@@ -353,7 +353,7 @@ fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     }
     if arguments.len() < 4 {
         eprintln!(
-            "private Change entry requires request, enroll-empty/resume, then change create arguments"
+            "private Change entry requires request, enroll-empty/resume, then change create/capture arguments"
         );
         return ExitCode::from(2);
     }
@@ -368,7 +368,7 @@ fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
         return ExitCode::from(2);
     }
     // SAFETY: selection precedes parsing and any worker/native setup. The only
-    // dispatch below is the audited synchronous Change-create handler.
+    // dispatch below is the audited synchronous Change create/initial-capture handlers.
     let owner = unsafe {
         pointbreak::session::enter_owned_change_command(
             request.to_owned(),

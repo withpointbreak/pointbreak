@@ -950,3 +950,323 @@ fn owned_change_create_real_command_roundtrip() {
         assert_eq!(files(&store.join("events")), interrupted_events);
     }
 }
+
+fn capture_args(repo: &Path, key: &Path, operation: &str, nonce: &str) -> Vec<String> {
+    vec![
+        "change".into(),
+        "capture".into(),
+        "--repo".into(),
+        repo.display().to_string(),
+        "--operation-id".into(),
+        format!("change-operation:{operation}"),
+        "--initial-nonce".into(),
+        nonce.into(),
+        "--include-untracked".into(),
+        "--summary".into(),
+        "real owned capture".into(),
+        "--sign-key".into(),
+        key.display().to_string(),
+        "--format".into(),
+        "json".into(),
+    ]
+}
+
+#[test]
+#[ignore = "exact composed review and coordinator native readiness required; assigned empty retained parent"]
+fn owned_change_capture_real_source_retry_and_recovery() {
+    let parent = PathBuf::from(
+        std::env::var_os("POINTBREAK_CONSUMER_FIXTURE").expect("assigned fresh parent"),
+    );
+    assert!(parent.is_absolute() && parent.is_dir());
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    let repo = parent.join("repo");
+    let home = parent.join("home");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let git = Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["init", "--quiet"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(git.status.success(), "{git:?}");
+    std::fs::create_dir(home.join("keys")).unwrap();
+    let key = pointbreak::keys::generate_key_in(
+        &home.join("keys"),
+        &pointbreak::keys::KeyName::parse("consumer").unwrap(),
+    )
+    .unwrap();
+    let nonce = "71".repeat(32);
+    let first = success(&invoke(
+        &home,
+        "sqlite-wal-bodyless-v1",
+        &owned(
+            "enroll-empty",
+            &args(&repo, key.private_key_path(), "real-create", &nonce),
+        ),
+    ));
+    std::fs::write(repo.join("actual.txt"), b"real source capture\n").unwrap();
+    let capture = capture_args(&repo, key.private_key_path(), "real-capture", &nonce);
+    let store = repo.join(".git/pointbreak");
+    // Two interruptions advance through the same frozen plan: the second retry
+    // must settle proposal first, then stop with declaration PROVED_PRESENT.
+    let mut interrupted = Vec::new();
+    for expected_events in [4, 5] {
+        let cut = invoke(
+            &home,
+            "sqlite-wal-bodyless-v1",
+            &owned("resume-cut-after-presence", &capture),
+        );
+        assert_eq!(cut.status.code(), Some(79));
+        assert_eq!(files(&store.join("events")).len(), expected_events);
+        let snapshot =
+            capture_ledger_snapshot(&store, &parent, &format!("after-cut-{expected_events}"));
+        assert_eq!(snapshot["phase"], "PROVED_PRESENT");
+        assert_eq!(snapshot["obligation"]["nextHead"], expected_events - 2);
+        interrupted.push(snapshot);
+    }
+    // A changed source must refuse before retry's first append can settle the
+    // retained declaration obligation. Preserve every live store byte.
+    let pending = tree_bytes(&store);
+    std::fs::write(
+        repo.join("actual.txt"),
+        b"changed while later obligation pending\n",
+    )
+    .unwrap();
+    let mismatch = invoke(&home, "sqlite-wal-bodyless-v1", &owned("resume", &capture));
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("exact source changed"));
+    assert_eq!(tree_bytes(&store), pending);
+    std::fs::write(repo.join("actual.txt"), b"real source capture\n").unwrap();
+    let original_plans = files(&store.join("operations"));
+    let plan = original_plans
+        .values()
+        .filter_map(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .find(|plan| plan["captureRevision"].is_object())
+        .unwrap();
+    let artifact_hash = plan["captureRevision"]["objectArtifactContentHash"]
+        .as_str()
+        .unwrap();
+    assert_eq!(artifact_hash.len(), 64);
+    assert!(artifact_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let artifact = store
+        .join("artifacts/objects")
+        .join(format!("{artifact_hash}.json"));
+    let original_artifact = std::fs::read(&artifact).unwrap();
+    std::fs::write(parent.join("original-artifact.json"), &original_artifact).unwrap();
+    std::fs::write(
+        parent.join("invalid-artifact.json"),
+        b"invalid artifact fixture\n",
+    )
+    .unwrap();
+    std::fs::write(&artifact, b"invalid artifact fixture\n").unwrap();
+    let invalid_artifact_state = tree_bytes(&store);
+    let artifact_refusal = invoke(&home, "sqlite-wal-bodyless-v1", &owned("resume", &capture));
+    assert!(!artifact_refusal.status.success());
+    assert_eq!(
+        tree_bytes(&store),
+        invalid_artifact_state,
+        "artifact failure must precede original obligation settlement"
+    );
+    std::fs::write(&artifact, &original_artifact).unwrap();
+    let mut changed_request = capture.clone();
+    let summary = changed_request
+        .iter()
+        .position(|arg| arg == "--summary")
+        .unwrap()
+        + 1;
+    changed_request[summary] = "different retained request".into();
+    let changed = invoke(
+        &home,
+        "sqlite-wal-bodyless-v1",
+        &owned("resume", &changed_request),
+    );
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("different Change inputs"));
+    assert_eq!(tree_bytes(&store), pending);
+    let captured = success(&invoke(
+        &home,
+        "sqlite-wal-bodyless-v1",
+        &owned("resume", &capture),
+    ));
+    assert_eq!(
+        captured["schema"],
+        "pointbreak.owned-change-capture-receipt.v1"
+    );
+    assert_eq!(captured["changeId"], first["changeId"]);
+    assert_eq!(captured["complete"], true);
+    assert_eq!(captured["events"].as_array().unwrap().len(), 3);
+    assert_eq!(captured["events"][0]["outcome"], "existing");
+    assert_eq!(captured["events"][1]["outcome"], "existing");
+    assert_eq!(captured["events"][2]["outcome"], "created");
+    assert!(captured.get("reviewCursor").is_none());
+    assert_eq!(
+        captured["acknowledgement"]["derived"]["availability"],
+        "not_observed"
+    );
+    assert!(
+        captured["acknowledgement"]["derived"]
+            .get("token")
+            .is_none()
+    );
+    assert_eq!(files(&store.join("operations")), original_plans);
+    let original_events = files(&store.join("events"));
+    assert_eq!(original_events.len(), 6);
+    let settled = capture_ledger_snapshot(&store, &parent, "after-settlement");
+    assert_eq!(settled["phase"], "SETTLED_PRESENT");
+    for snapshot in &interrupted {
+        let obligation = &snapshot["obligation"];
+        let key = obligation["key"].as_str().unwrap();
+        let receipt = &settled["receipts"][key];
+        assert_eq!(receipt["originalAttempt"], obligation["attemptId"]);
+        assert_eq!(receipt["sequence"], obligation["nextHead"]);
+        assert_eq!(receipt["storedSha256"], obligation["expectedSha256"]);
+        assert_eq!(receipt["storedLength"], obligation["expectedLength"]);
+        for (key, earlier) in snapshot["receipts"].as_object().unwrap() {
+            assert_eq!(
+                &settled["receipts"][key], earlier,
+                "earlier receipt changed"
+            );
+        }
+    }
+    for event in captured["events"].as_array().unwrap() {
+        assert_eq!(
+            event["appendAcknowledgement"]["appendSettlement"],
+            "confirmed"
+        );
+        let key = event["idempotencyKey"].as_str().unwrap();
+        assert_eq!(
+            settled["receipts"][key]["originalAttempt"],
+            event["appendAcknowledgement"]["attemptId"]
+        );
+    }
+    let retried = success(&invoke(
+        &home,
+        "sqlite-wal-bodyless-v1",
+        &owned("resume", &capture),
+    ));
+    assert_eq!(retried["revision"], captured["revision"]);
+    assert!(
+        retried["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["outcome"] == "existing")
+    );
+    assert_eq!(files(&store.join("operations")), original_plans);
+    assert_eq!(files(&store.join("events")), original_events);
+    std::fs::write(repo.join("actual.txt"), b"different source must refuse\n").unwrap();
+    let refused = invoke(&home, "sqlite-wal-bodyless-v1", &owned("resume", &capture));
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("exact source changed"));
+    assert_eq!(files(&store.join("events")), original_events);
+    std::fs::write(repo.join("actual.txt"), b"real source capture\n").unwrap();
+    refused_without_effect(
+        &home,
+        &store,
+        data_request(&repo, "read_changes"),
+        "projection absent",
+    );
+    success(&invoke_data(&home, data_request(&repo, "rebuild")));
+    let view = success(&invoke_data(&home, data_request(&repo, "read_changes")));
+    assert_eq!(view["head"], 4);
+    assert!(contains_string(
+        &view,
+        captured["revision"]["revisionId"].as_str().unwrap()
+    ));
+    success(&invoke(
+        &home,
+        "sqlite-wal-bodyless-v1",
+        &owned(
+            "resume",
+            &args(
+                &repo,
+                key.private_key_path(),
+                "later-real-append",
+                &"72".repeat(32),
+            ),
+        ),
+    ));
+    refused_without_effect(&home, &store, data_request(&repo, "read_changes"), "stale");
+    success(&invoke_data(&home, data_request(&repo, "rebuild")));
+    let recovered = success(&invoke_data(&home, data_request(&repo, "read_changes")));
+    assert_eq!(recovered["head"], 5);
+    std::fs::write(
+        parent.join("real-capture.json"),
+        serde_json::to_vec_pretty(&captured).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        parent.join("recovered-changes.json"),
+        serde_json::to_vec_pretty(&recovered).unwrap(),
+    )
+    .unwrap();
+}
+
+// The product child has exited before this test-only oracle runs. SQL opens
+// only a retained offline copy, never the native-owned authoritative database.
+fn capture_ledger_snapshot(store: &Path, parent: &Path, label: &str) -> Value {
+    let selection: Value = serde_json::from_slice(
+        &std::fs::read(
+            store
+                .join("append-progress/enrollment")
+                .join(format!("{}.json", "1".repeat(64))),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let incarnation = selection["incarnationId"].as_str().unwrap();
+    assert!(!incarnation.contains(['/', '\\']));
+    let source = store.join("append-progress/incarnations").join(incarnation);
+    let copy = parent.join(label);
+    std::fs::create_dir(&copy).unwrap();
+    for name in ["ledger.sqlite", "ledger.sqlite-wal"] {
+        let path = source.join(name);
+        if path.exists() {
+            std::fs::copy(path, copy.join(name)).unwrap();
+        }
+    }
+    let db = rusqlite::Connection::open_with_flags(
+        copy.join("ledger.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (phase, obligation): (String, Option<String>) = db
+        .query_row(
+            "SELECT phase,original_obligation_json FROM current WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let mut receipts = serde_json::Map::new();
+    {
+        let mut query = db.prepare("SELECT sequence,key,stored_sha256,stored_length,original_attempt FROM receipt ORDER BY sequence").unwrap();
+        let rows = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            let (sequence, key, sha, length, attempt) = row.unwrap();
+            receipts.insert(key.clone(), serde_json::json!({"sequence":sequence,"key":key,"storedSha256":sha,"storedLength":length,"originalAttempt":attempt}));
+        }
+    }
+    db.close().unwrap();
+    let result = serde_json::json!({"phase":phase,"obligation":obligation.map(|value| serde_json::from_str::<Value>(&value).unwrap()),"receipts":receipts});
+    std::fs::write(
+        copy.join("observed.json"),
+        serde_json::to_vec_pretty(&result).unwrap(),
+    )
+    .unwrap();
+    result
+}

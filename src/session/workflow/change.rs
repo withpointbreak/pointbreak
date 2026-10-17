@@ -32,6 +32,12 @@ use crate::session::{
     writer_from_options,
 };
 
+#[cfg(target_os = "macos")]
+mod owned_capture;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use owned_capture::capture_owned_change_revision;
+
 pub const CHANGE_OPERATION_SCHEMA_V1: &str = "pointbreak.change-operation.v1";
 const CHANGE_CAPTURE_CHECKPOINT_SCHEMA_V1: &str = "pointbreak.change-capture-checkpoint.v1";
 

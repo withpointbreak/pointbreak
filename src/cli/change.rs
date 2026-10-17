@@ -539,14 +539,15 @@ pub(super) fn run(
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn run_owned_create(
+pub(super) fn run_owned_mutation(
     args: ChangeArgs,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match args.command {
         ChangeCommand::Create(args) => run_create(args, stdout, stderr),
-        _ => Err("private owner admits only change create".into()),
+        ChangeCommand::Capture(args) => run_change_capture_mode(args, stdout, stderr, true),
+        _ => Err("private owner admits only change create or initial capture".into()),
     }
 }
 
@@ -699,6 +700,21 @@ fn run_change_capture(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_change_capture_mode(args, stdout, stderr, false)
+}
+
+fn run_change_capture_mode(
+    args: ChangeCaptureArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    owned: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if owned && args.initial_nonce.is_none() {
+        return Err(
+            "owned capture currently requires --initial-nonce; advancing capture is unsupported"
+                .into(),
+        );
+    }
     if args.predecessor.len() != args.predecessor_artifact_hash.len() {
         return Err("each --predecessor requires one --predecessor-artifact-hash".into());
     }
@@ -741,6 +757,12 @@ fn run_change_capture(
             RevisionId::new(revision),
             artifact_hash,
         )?);
+    }
+    #[cfg(target_os = "macos")]
+    if owned {
+        let receipt = pointbreak::session::capture_owned_change_revision(operation)?;
+        common::surface_best_effort_skip(&skip, stderr);
+        return write(&args.format_args, stdout, &receipt);
     }
     let receipt = capture_change_revision(operation)?;
     common::surface_best_effort_skip(&skip, stderr);

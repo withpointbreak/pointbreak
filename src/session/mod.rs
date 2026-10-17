@@ -186,6 +186,9 @@ pub(crate) use store::{
     worktree_fingerprint_for_files,
 };
 pub(in crate::session) use store::{body_artifact, fingerprint, object_artifact, store_init};
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use workflow::capture_owned_change_revision;
 pub use workflow::review_summary::{
     ActorRelation, BackfillExclusion, COUNTED_INPUT_DIGEST_ALGORITHM, Count, CountedInputEntry,
     CountedInputKindCounts, CountedInputReceipt, CurrentAndHistorical, FirstCaptureResults,

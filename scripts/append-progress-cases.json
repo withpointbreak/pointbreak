@@ -1,6 +1,7 @@
 [
   {
     "id": "S01",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s01_request",
     "macos": 0,
     "windows": 0,
@@ -11,6 +12,7 @@
   },
   {
     "id": "S02",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s02_empty",
     "macos": 6,
     "windows": 6,
@@ -21,6 +23,7 @@
   },
   {
     "id": "S03",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s03_signed_plan",
     "macos": 1,
     "windows": 1,
@@ -31,6 +34,7 @@
   },
   {
     "id": "S04",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s04_resume_signer",
     "macos": 1,
     "windows": 1,
@@ -41,6 +45,7 @@
   },
   {
     "id": "S05",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s05_e1_interleaving",
     "macos": 1,
     "windows": 1,
@@ -51,6 +56,7 @@
   },
   {
     "id": "S06",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s06_activation",
     "macos": 4,
     "windows": 4,
@@ -61,6 +67,7 @@
   },
   {
     "id": "S07",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s07_init",
     "macos": 1,
     "windows": 1,
@@ -71,6 +78,7 @@
   },
   {
     "id": "S08",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s08_completion",
     "macos": 3,
     "windows": 3,
@@ -81,6 +89,7 @@
   },
   {
     "id": "S09",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s09_certify",
     "macos": 1,
     "windows": 1,
@@ -91,6 +100,7 @@
   },
   {
     "id": "S26",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s26_reader_bootstrap_transaction",
     "macos": 1,
     "windows": 1,
@@ -101,6 +111,7 @@
   },
   {
     "id": "S27",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s27_reader_after_commit_refused",
     "macos": 1,
     "windows": 1,
@@ -111,6 +122,7 @@
   },
   {
     "id": "S10",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s10_selector",
     "macos": 4,
     "windows": 4,
@@ -121,6 +133,7 @@
   },
   {
     "id": "S11",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s11_selected_read",
     "macos": 6,
     "windows": 6,
@@ -131,6 +144,7 @@
   },
   {
     "id": "S12",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s12_missing_plan",
     "macos": 4,
     "windows": 4,
@@ -141,6 +155,7 @@
   },
   {
     "id": "S13",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s13_signature",
     "macos": 10,
     "windows": 10,
@@ -151,6 +166,7 @@
   },
   {
     "id": "S14",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s14_extra_authority",
     "macos": 6,
     "windows": 6,
@@ -161,6 +177,7 @@
   },
   {
     "id": "S15",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s15_boundary_cuts",
     "macos": 6,
     "windows": 6,
@@ -171,6 +188,7 @@
   },
   {
     "id": "S16",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s16_sql_uncertainty",
     "macos": 3,
     "windows": 3,
@@ -181,6 +199,7 @@
   },
   {
     "id": "S17",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s17_barriers",
     "macos": 5,
     "windows": 5,
@@ -191,6 +210,7 @@
   },
   {
     "id": "S18",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s18_rebinding",
     "macos": 10,
     "windows": 10,
@@ -201,6 +221,7 @@
   },
   {
     "id": "S18-DIAGNOSTIC",
+    "classification": "diagnostic",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s18_root_rename_diagnostic",
     "macos": 0,
     "windows": 2,
@@ -211,6 +232,7 @@
   },
   {
     "id": "S19",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s19_native_boundaries",
     "macos": 2,
     "windows": 2,
@@ -221,6 +243,7 @@
   },
   {
     "id": "S20",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s20_predecessor_fence",
     "macos": 5,
     "windows": 0,
@@ -231,6 +254,7 @@
   },
   {
     "id": "S21",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s21_no_public_route",
     "macos": 0,
     "windows": 0,
@@ -241,6 +265,7 @@
   },
   {
     "id": "S22",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s22_fresh_process",
     "macos": 1,
     "windows": 1,
@@ -251,6 +276,7 @@
   },
   {
     "id": "S24",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s24_acl_native",
     "macos": 0,
     "windows": 4,
@@ -261,6 +287,7 @@
   },
   {
     "id": "S25",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s25_actual_native_alias_and_retirement",
     "macos": 3,
     "windows": 4,
@@ -271,6 +298,7 @@
   },
   {
     "id": "S23",
+    "classification": "qualification",
     "name": "session::append_progress::tests::enrollment_controls::enrollment_s23_acl_shapes",
     "macos": 0,
     "windows": 0,
@@ -281,6 +309,7 @@
   },
   {
     "id": "R01",
+    "classification": "qualification",
     "name": "session::append_progress::tests::checkpoint_progress_native_admission_creates_no_enrollment",
     "macos": 1,
     "windows": 1,
@@ -291,6 +320,7 @@
   },
   {
     "id": "R02",
+    "classification": "qualification",
     "name": "session::append_progress::tests::checkpoint_progress_native_sync_checks_files_and_parent_binding",
     "macos": 3,
     "windows": 0,
@@ -301,6 +331,7 @@
   },
   {
     "id": "R05",
+    "classification": "qualification",
     "name": "session::append_progress::tests::controls::checkpoint_progress_exact_interface",
     "macos": 1,
     "windows": 1,
@@ -311,6 +342,7 @@
   },
   {
     "id": "R07",
+    "classification": "qualification",
     "name": "session::append_progress::tests::controls::checkpoint_progress_exact_reparse",
     "macos": 3,
     "windows": 3,
@@ -321,6 +353,7 @@
   },
   {
     "id": "R06",
+    "classification": "qualification",
     "name": "session::append_progress::tests::controls::checkpoint_progress_exact_rebinding",
     "macos": 3,
     "windows": 3,
@@ -331,6 +364,7 @@
   },
   {
     "id": "R03",
+    "classification": "qualification",
     "name": "session::append_progress::tests::controls::checkpoint_progress_carrier_controls",
     "macos": 3,
     "windows": 3,
@@ -341,6 +375,7 @@
   },
   {
     "id": "R09",
+    "classification": "qualification",
     "name": "session::append_progress::tests::controls::checkpoint_progress_reparse_controls",
     "macos": 2,
     "windows": 2,
@@ -351,6 +386,7 @@
   },
   {
     "id": "R10",
+    "classification": "qualification",
     "name": "session::append_progress::tests::controls::checkpoint_progress_sqlite_controls",
     "macos": 1,
     "windows": 1,
@@ -361,6 +397,7 @@
   },
   {
     "id": "R04",
+    "classification": "qualification",
     "name": "session::append_progress::tests::controls::checkpoint_progress_child",
     "macos": 0,
     "windows": 0,
@@ -371,6 +408,7 @@
   },
   {
     "id": "R08",
+    "classification": "qualification",
     "name": "session::append_progress::tests::controls::checkpoint_progress_fresh_process_recovery",
     "macos": 6,
     "windows": 6,
@@ -381,6 +419,7 @@
   },
   {
     "id": "R11",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l01_init_and_gate_order",
     "macos": 1,
     "windows": 1,
@@ -391,6 +430,7 @@
   },
   {
     "id": "R12",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l02_reopen_and_vector",
     "macos": 1,
     "windows": 1,
@@ -401,6 +441,7 @@
   },
   {
     "id": "R13",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l03_missing_database",
     "macos": 1,
     "windows": 1,
@@ -411,6 +452,7 @@
   },
   {
     "id": "R14",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l04_missing_singletons",
     "macos": 2,
     "windows": 2,
@@ -421,6 +463,7 @@
   },
   {
     "id": "R15",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l05_schema_rejections",
     "macos": 11,
     "windows": 11,
@@ -431,6 +474,7 @@
   },
   {
     "id": "R16",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l06_version_phase_and_json",
     "macos": 10,
     "windows": 10,
@@ -441,6 +485,7 @@
   },
   {
     "id": "R17",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l07_baseline_rejections",
     "macos": 4,
     "windows": 4,
@@ -451,6 +496,7 @@
   },
   {
     "id": "R18",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l08_binding_rejections",
     "macos": 4,
     "windows": 4,
@@ -461,6 +507,7 @@
   },
   {
     "id": "R19",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l09_prefix_rejections",
     "macos": 3,
     "windows": 3,
@@ -471,6 +518,7 @@
   },
   {
     "id": "R20",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l10_numeric_rejections",
     "macos": 6,
     "windows": 6,
@@ -481,6 +529,7 @@
   },
   {
     "id": "R21",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l11_attempt_receipt_rejections",
     "macos": 3,
     "windows": 3,
@@ -491,6 +540,7 @@
   },
   {
     "id": "R22",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l12_foreign_root_guard",
     "macos": 2,
     "windows": 2,
@@ -501,6 +551,7 @@
   },
   {
     "id": "R23",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l13_physical_paths",
     "macos": 5,
     "windows": 7,
@@ -511,6 +562,7 @@
   },
   {
     "id": "R24",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l14_native_anchor_verdicts",
     "macos": 1,
     "windows": 1,
@@ -521,6 +573,7 @@
   },
   {
     "id": "R25",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l15_pragmas_and_gate_bounds",
     "macos": 1,
     "windows": 1,
@@ -531,6 +584,7 @@
   },
   {
     "id": "R26",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l16_checkpoint_barrier_failures",
     "macos": 7,
     "windows": 7,
@@ -541,6 +595,7 @@
   },
   {
     "id": "R27",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l17_precommit_process_cuts",
     "macos": 2,
     "windows": 2,
@@ -551,6 +606,7 @@
   },
   {
     "id": "R28",
+    "classification": "qualification",
     "name": "session::append_progress::tests::ledger_controls::ledger_l18_postcommit_process_cuts",
     "macos": 3,
     "windows": 3,

@@ -60,11 +60,11 @@ impl Drop for OwnedChangeCommand {
     }
 }
 
-/// Select one private Change-create command before parsing, tracing or workers.
+/// Select one private Change create/initial-capture command before parsing, tracing or workers.
 ///
 /// # Safety
 /// The caller owns the entire disposable process and must run only the audited
-/// Change-create parser/handler while this value lives. No embedding host,
+/// Change create/initial-capture parser/handler while this value lives. No embedding host,
 /// sibling operation or background worker may need continued execution. The
 /// terminal callback must exit immediately without unwinding. Arguments or
 /// environment alone never grant this authority.
@@ -255,7 +255,7 @@ impl Consumer {
     pub(in crate::session) fn store_dir(&self) -> &Path {
         &self.canonical
     }
-    fn validate(&self) -> Result<()> {
+    pub(in crate::session) fn validate(&self) -> Result<()> {
         self.clone.validate(&self.common)?;
         self.root.validate_live()?;
         self.authority.validate_physical_root(&self.canonical)?;
@@ -264,11 +264,26 @@ impl Consumer {
         }
         Ok(())
     }
+    pub(in crate::session) fn derived_acknowledgement(&self) -> DerivedWriteAcknowledgementV1 {
+        if self.profile == DerivedAccessProfile::Off {
+            DerivedWriteAcknowledgementV1::off()
+        } else {
+            DerivedWriteAcknowledgementV1::not_observed()
+        }
+    }
     pub(in crate::session) fn append(
         &self,
         operation: &str,
         event: &ShoreEvent,
     ) -> Result<(EventWriteOutcome, bool)> {
+        let (outcome, finalized, _) = self.append_acknowledged(operation, event)?;
+        Ok((outcome, finalized))
+    }
+    pub(in crate::session) fn append_acknowledged(
+        &self,
+        operation: &str,
+        event: &ShoreEvent,
+    ) -> Result<(EventWriteOutcome, bool, serde_json::Value)> {
         self.validate()?;
         // The original operation and logical event determine one stable attempt.
         let attempt = sha256_json_hex(&serde_json::json!({
@@ -288,12 +303,8 @@ impl Consumer {
         let outcome = result
             .outcome
             .ok_or_else(|| refuse("append returned no authority outcome"))?;
-        let derived = if self.profile == DerivedAccessProfile::Off {
-            DerivedWriteAcknowledgementV1::off()
-        } else {
-            DerivedWriteAcknowledgementV1::not_observed()
-        };
-        let diagnostic = serde_json::to_string(&ConsumerAcknowledgement {
+        let derived = self.derived_acknowledgement();
+        let acknowledgement = serde_json::to_value(&ConsumerAcknowledgement {
             authority_outcome: outcome,
             append_settlement: if result.finalized {
                 AppendSettlement::Confirmed
@@ -306,9 +317,10 @@ impl Consumer {
             detail: result.detail,
         })?;
         COMMAND.with(|slot| {
-            slot.borrow_mut().as_mut().expect("live owner").diagnostic = Some(diagnostic)
+            slot.borrow_mut().as_mut().expect("live owner").diagnostic =
+                Some(acknowledgement.to_string())
         });
-        Ok((outcome, result.finalized))
+        Ok((outcome, result.finalized, acknowledgement))
     }
 }
 

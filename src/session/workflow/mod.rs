@@ -1481,3 +1481,7 @@ mod interaction_attribution_tests {
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use change::capture_owned_change_revision;

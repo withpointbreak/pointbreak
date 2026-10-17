@@ -3152,7 +3152,7 @@ test("D78 publishes one closed repair-base proof after exact setup and reload", 
 	const observations = [];
 	let loggingFails = false;
 	const result = await runD70BrowserSelftest(
-		async ({ createD78RepairBaseProof, createProfileRequestLifecycle }) => {
+		async ({ createD78RepairBaseProof, createProfileRequestLifecycle, createRequestHealthSnapshot, recordFocusedRequestHealth, createDiagnostics }) => {
 			assert.equal(
 				typeof createD78RepairBaseProof,
 				"function",
@@ -3432,6 +3432,75 @@ test("D78 publishes one closed repair-base proof after exact setup and reload", 
 				}
 				return diagnostic;
 			};
+			const requestFailure = {
+				method: "GET", resourceType: "fetch", url: `${primaryBaseUrl}/api/v2/profile`,
+				error: "net::ERR_ABORTED",
+				attribution: {
+					lifecyclePhase: "active", requestState: "outstanding", clientRecordStatus: "present",
+					originCategory: "primary-origin", initiator: "main-frame", retired: false,
+					documentGeneration: 1, terminalDocumentGeneration: 2,
+					routeVisitId: 3, terminalRouteVisitId: 4,
+				},
+				clientSupersession: {
+					lookupStatus: "complete", signalBearing: true, reason: "superseded", abortCaller: "route-generation",
+					sourceRouteEventKind: "hashchange", abortRouteEventKind: "hashchange", sourceRouteEventLive: false,
+					fetchTerminalAtAbort: "pending", bodyTerminalAtAbort: "pending",
+					fetchTerminal: "fetch-reject-after-signal", bodyTerminal: "pending", dispatchOpen: true,
+					sourceHash: "PRIVATE-MARKER-source", observedSourceHash: "PRIVATE-MARKER-source",
+					abortHash: "PRIVATE-MARKER-target", terminalHash: "PRIVATE-MARKER-target",
+				},
+			};
+			const failedHealth = (failures) => recordFocusedRequestHealth({
+				diagnostics: createDiagnostics(), requestLifecycleFailures: [], primaryBaseUrl,
+				requestHealth: createRequestHealthSnapshot({
+					requestFailures: failures, isAdmissibleRequestFailure: () => false,
+				}),
+			});
+			const sample = transported((c) => { c.health = failedHealth([requestFailure]); }, "unexpectedZero");
+			assert.equal(sample.health.unexpectedRequestFailureCount, 1);
+			assert.deepEqual(sample.unexpectedRequest, {
+				sampleCount: 1, omittedCount: 0,
+				method: "GET", resourceType: "fetch", endpoint: "profile", error: "net::ERR_ABORTED",
+				lifecyclePhase: "active", requestState: "outstanding", clientRecordStatus: "present",
+				originCategory: "primary-origin", initiator: "main-frame", retired: false,
+				sameDocument: false, sameVisit: false,
+				lookupStatus: "complete", signalBearing: true, reason: "superseded", abortCaller: "route-generation",
+				sourceEvent: "hashchange", abortEvent: "hashchange", sourceEventLive: false, dispatchOpen: true,
+				fetchAtAbort: "pending", bodyAtAbort: "pending", fetchTerminal: "fetch-reject-after-signal", bodyTerminal: "pending",
+				sourceMatchesObserved: true, abortMatchesTerminal: true, sourceMatchesAbort: false,
+			});
+			assert.equal(transported((c) => {
+				c.health = failedHealth([requestFailure, { ...requestFailure, error: "PRIVATE-MARKER" }]);
+			}, "unexpectedZero").unexpectedRequest.omittedCount, 1);
+			const unknown = transported((c) => {
+				const privateValue = "PRIVATE-MARKER".repeat(10000);
+				c.health = failedHealth([{ method: privateValue, resourceType: privateValue, url: privateValue, error: privateValue }]);
+			}, "unexpectedZero").unexpectedRequest;
+			assert.equal(unknown.method, "other");
+			assert.equal(unknown.endpoint, "other");
+			assert.equal(unknown.error, "other");
+			assert.equal(unknown.sameDocument, "unavailable");
+			assert.equal(unknown.sameVisit, "unavailable");
+			assert.equal(transported((c) => {
+				c.health = failedHealth([requestFailure]);
+				Object.defineProperty(c.health.unexpectedRequestFailure, "method", { get() { assert.fail("diagnostic invoked a request getter"); } });
+			}, "unexpectedZero").unexpectedRequest.method, "unreadable");
+			assert.deepEqual(transported((c) => {
+				c.health.unexpectedRequestFailureCount = 1;
+			}, "unexpectedZero").unexpectedRequest, { sampleCount: 0, omittedCount: 1 });
+			const poisoned = transported((c) => {
+				c.health = failedHealth([requestFailure]);
+				c.health.unexpectedRequestFailure = new Proxy({}, {
+					getOwnPropertyDescriptor() { throw new Error("PRIVATE-MARKER"); },
+				});
+			});
+			assert.deepEqual(poisoned, { schema: "pointbreak.browser-d78-reload-failure.v1", status: "unavailable" });
+			const withObservation = structuredClone(input);
+			Object.assign(withObservation.health, {
+				unexpectedRequestFailure: requestFailure, primaryBaseUrl,
+			});
+			assert.deepEqual(JSON.parse(JSON.stringify(vmProof(withObservation))), expectedProof,
+				"observation inputs must not alter acceptance or the successful proof");
 			for (const [code, mutate] of negatives) transported(mutate, code);
 			const vmComplete = transported((c) => {
 				for (const [, mutate] of negatives) mutate(c);

@@ -22,6 +22,26 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def case_scope(inventory, host):
+    require(host in ('macos', 'windows'), 'case host')
+    require(len(inventory) == 56 and len({c['name'] for c in inventory}) == 56
+            and len({c['id'] for c in inventory}) == 56, 'case inventory')
+    for case in inventory:
+        classification = case.get('classification')
+        require(isinstance(classification, str)
+                and classification in ('qualification', 'diagnostic'), 'case classification')
+        require((classification == 'diagnostic') == (case['id'] == 'S18-DIAGNOSTIC'),
+                'diagnostic classification')
+    expected = [c for c in inventory if c[host] or c['pure'] or c['child_entry']]
+    selected = sorted((c for c in expected if not c['child_entry']
+                       and c['classification'] == 'qualification'), key=lambda c: not c['pure'])
+    count, roots = (53, 175) if host == 'macos' else (52, 174)
+    require(len(selected) == count and sum(c[host] for c in selected) == roots, 'finite gate scope')
+    discovery = [(c['name'], c[host + '_gate'] or c['child_entry']
+                  or c['classification'] == 'diagnostic') for c in expected]
+    return selected, discovery
+
+
 def main():
     config_path = Path(sys.argv[1]).resolve(strict=True)
     config = json.loads(config_path.read_text())
@@ -30,10 +50,7 @@ def main():
     source = Path(config['source'])
     evidence = Path(config['evidence'])
     inventory = json.loads((source / 'scripts/append-progress-cases.json').read_text())
-    require(len(inventory) == 55 and len({c['name'] for c in inventory}) == 55, 'case inventory')
-    expected = [c for c in inventory if c['macos'] or c['pure'] or c['child_entry']]
-    selected = sorted((c for c in expected if not c['child_entry']), key=lambda c: not c['pure'])
-    require(len(selected) == 53 and sum(c['macos'] for c in selected) == 175, 'finite gate scope')
+    selected, discovery = case_scope(inventory, 'macos')
     manifest = json.loads(Path(config['fixture_manifest']).read_text())
     require(manifest['schema'] == 'append-progress-fixtures-v1' and manifest['host'] == 'macos', 'fixture schema')
     require(re.fullmatch(r'append-gate-[a-z0-9-]+', manifest['run']), 'fresh run namespace')
@@ -76,7 +93,7 @@ def main():
     require(code == 0, 'discovery failed; preserve')
     listing = json.loads((folder / 'stdout').read_text())
     actual = [(name, info['ignored']) for suite in listing['rust-suites'].values() for name, info in suite['testcases'].items() if info['filter-match']['status'] == 'matches']
-    require(sorted(actual) == sorted((c['name'], c['macos_gate'] or c['child_entry']) for c in expected), 'compiled case/ignore inventory mismatch')
+    require(sorted(actual) == sorted(discovery), 'compiled case/ignore inventory mismatch')
     run_ids = set()
     passed = []
     for case in selected:

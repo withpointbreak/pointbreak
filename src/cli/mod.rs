@@ -212,8 +212,8 @@ fn dispatch_owned_change(
     // preflight or a derived coordinator. Counting uses the existing observer.
     pointbreak::git::validate_backend_selector()?;
     match cli.command {
-        Command::Change(args) => change::run_owned_create(args, stdout, stderr),
-        _ => Err("private owner admits only change create".into()),
+        Command::Change(args) => change::run_owned_mutation(args, stdout, stderr),
+        _ => Err("private owner admits only change create or initial capture".into()),
     }
 }
 
