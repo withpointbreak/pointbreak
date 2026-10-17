@@ -22,13 +22,42 @@ use crate::session::{DerivedWriteAcknowledgementV1, EventWriteOutcome};
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ConsumerAcknowledgement {
+pub(in crate::session) struct ConsumerAcknowledgement {
     authority_outcome: EventWriteOutcome,
     append_settlement: AppendSettlement,
-    derived: DerivedWriteAcknowledgementV1,
+    pub(in crate::session) derived: DerivedWriteAcknowledgementV1,
     attempt_id: String,
     head: Option<u64>,
     detail: Option<String>,
+}
+impl ConsumerAcknowledgement {
+    pub(in crate::session) fn new(
+        profile: DerivedAccessProfile,
+        authority_outcome: EventWriteOutcome,
+        finalized: bool,
+        attempt_id: String,
+        head: Option<u64>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            authority_outcome,
+            append_settlement: if finalized {
+                AppendSettlement::Confirmed
+            } else {
+                AppendSettlement::Unsettled
+            },
+            derived: if !finalized {
+                DerivedWriteAcknowledgementV1::unavailable()
+            } else if profile == DerivedAccessProfile::Off {
+                DerivedWriteAcknowledgementV1::off()
+            } else {
+                DerivedWriteAcknowledgementV1::not_observed()
+            },
+            attempt_id,
+            head: if finalized { head } else { None },
+            detail,
+        }
+    }
 }
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -264,13 +293,6 @@ impl Consumer {
         }
         Ok(())
     }
-    pub(in crate::session) fn derived_acknowledgement(&self) -> DerivedWriteAcknowledgementV1 {
-        if self.profile == DerivedAccessProfile::Off {
-            DerivedWriteAcknowledgementV1::off()
-        } else {
-            DerivedWriteAcknowledgementV1::not_observed()
-        }
-    }
     pub(in crate::session) fn append(
         &self,
         operation: &str,
@@ -283,7 +305,7 @@ impl Consumer {
         &self,
         operation: &str,
         event: &ShoreEvent,
-    ) -> Result<(EventWriteOutcome, bool, serde_json::Value)> {
+    ) -> Result<(EventWriteOutcome, bool, ConsumerAcknowledgement)> {
         self.validate()?;
         // The original operation and logical event determine one stable attempt.
         let attempt = sha256_json_hex(&serde_json::json!({
@@ -303,22 +325,17 @@ impl Consumer {
         let outcome = result
             .outcome
             .ok_or_else(|| refuse("append returned no authority outcome"))?;
-        let derived = self.derived_acknowledgement();
-        let acknowledgement = serde_json::to_value(&ConsumerAcknowledgement {
-            authority_outcome: outcome,
-            append_settlement: if result.finalized {
-                AppendSettlement::Confirmed
-            } else {
-                AppendSettlement::Unsettled
-            },
-            derived,
-            attempt_id: attempt,
-            head: result.head,
-            detail: result.detail,
-        })?;
+        let acknowledgement = ConsumerAcknowledgement::new(
+            self.profile,
+            outcome,
+            result.finalized,
+            attempt,
+            result.head,
+            result.detail,
+        );
+        let diagnostic = serde_json::to_string(&acknowledgement)?;
         COMMAND.with(|slot| {
-            slot.borrow_mut().as_mut().expect("live owner").diagnostic =
-                Some(acknowledgement.to_string())
+            slot.borrow_mut().as_mut().expect("live owner").diagnostic = Some(diagnostic)
         });
         Ok((outcome, result.finalized, acknowledgement))
     }

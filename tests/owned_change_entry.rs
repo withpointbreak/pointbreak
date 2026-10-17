@@ -1051,8 +1051,15 @@ fn owned_change_capture_real_source_retry_and_recovery() {
     let artifact_hash = plan["captureRevision"]["objectArtifactContentHash"]
         .as_str()
         .unwrap();
+    let artifact_hash = artifact_hash
+        .strip_prefix("sha256:")
+        .expect("validated content hash");
     assert_eq!(artifact_hash.len(), 64);
-    assert!(artifact_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(
+        artifact_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
     let artifact = store
         .join("artifacts/objects")
         .join(format!("{artifact_hash}.json"));

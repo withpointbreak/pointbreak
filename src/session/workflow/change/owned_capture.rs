@@ -2,7 +2,7 @@
 //! The immutable operation plan is recovery state; C4 remains the sole publisher.
 use super::*;
 use crate::model::{EngagementType, ReviewTargetRef, TargetRef};
-use crate::session::append_progress::consumer::Consumer;
+use crate::session::append_progress::consumer::{Consumer, ConsumerAcknowledgement};
 use crate::session::event::{EventType, WorkObjectProposedPayload};
 use crate::session::store::backend::StoreBackend;
 use crate::session::workflow::capture::{
@@ -40,6 +40,7 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
     let existing = plan_path
         .try_exists()
         .map_err(|error| io_error("inspect capture plan", &plan_path, error))?;
+    consumer.validate()?;
     let plan = if existing {
         let retained = read_matching_plan(&plan_path, &options.operation_id, &request_hash)?;
         validate_retained_plan(&retained, &options, &material, &descriptor)?;
@@ -57,45 +58,39 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
         persist_operation_plan(&plan_path, &plan)?;
         plan
     };
-    // The directory barriers precede every publication, including a retry after
-    // a crash between file sync and the original parent-directory sync.
-    for path in [
-        consumer.store_dir().join("operations"),
-        consumer.store_dir().to_path_buf(),
-    ] {
-        fs::File::open(&path)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| io_error("sync capture operation directory", &path, error))?;
-    }
+    consumer.validate()?;
     let current = prepare_capture_material(&repo, &options.capture)?;
     if current.fingerprint != material.fingerprint || current.artifact != material.artifact {
         return Err(invalid_input(
             "capture source changed before append; restore the retained source or use a new operation id",
         ));
     }
-    consumer.validate()?;
-    crate::session::object_artifact::write_prepared_object_artifact_to(
-        &StoreBackend::Local(consumer.store_dir().to_path_buf()),
-        &material.fingerprint,
-        material.artifact.clone(),
+    let (events, complete) = append_prepared_plan(
+        consumer.store_dir(),
+        &plan_path,
+        &material.artifact.content_hash,
+        &plan,
+        |path| {
+            consumer.validate()?;
+            fs::File::open(path)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| io_error("sync owned capture preparation", path, error))?;
+            consumer.validate()
+        },
+        || {
+            consumer.validate()?;
+            crate::session::object_artifact::write_prepared_object_artifact_to(
+                &StoreBackend::Local(consumer.store_dir().to_path_buf()),
+                &material.fingerprint,
+                material.artifact.clone(),
+            )?;
+            consumer.validate()
+        },
+        |event| consumer.append_acknowledged(&plan.operation_id, event),
     )?;
-    consumer.validate()?;
-    let (events, complete) = append_plan(&plan, |event| {
-        consumer.append_acknowledged(&plan.operation_id, event)
-    })?;
-    let created = events
-        .iter()
-        .filter(|event| event.event.outcome == ChangeOperationEventOutcomeV1::Created)
-        .count();
-    let mut derived = DerivedWriteAggregate::default();
-    derived.add(consumer.derived_acknowledgement(), []);
     let mut diagnostics = Vec::new();
-    let mut acknowledgement = derived.finish(created, events.len() - created, &mut diagnostics);
-    acknowledgement.operation_receipt = if existing {
-        OperationReceiptAcknowledgementV1::existing(plan.operation_id.clone())
-    } else {
-        OperationReceiptAcknowledgementV1::recorded(plan.operation_id.clone())
-    };
+    let acknowledgement =
+        capture_acknowledgement(&events, &plan.operation_id, existing, &mut diagnostics);
     consumer.validate()?;
     // A different schema intentionally cannot be mistaken for the public
     // currentness-qualified capture receipt. No cursor or visibility token.
@@ -126,12 +121,72 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
 struct OwnedCaptureEventReceipt {
     #[serde(flatten)]
     event: ChangeOperationEventReceiptV1,
-    append_acknowledgement: serde_json::Value,
+    append_acknowledgement: ConsumerAcknowledgement,
+}
+
+// The caller has validated the complete plan and prepared exact artifact.
+// Freeze the plan before artifact validation/persistence, then repeat the
+// artifact barriers before append. Reuse must repair a previously interrupted
+// file-data or name barrier, under the caller's retained ownership checks.
+fn append_prepared_plan(
+    store: &Path,
+    plan_path: &Path,
+    artifact_hash: &str,
+    plan: &ChangeOperationPlanV1,
+    mut sync: impl FnMut(&Path) -> Result<()>,
+    prepare_artifact: impl FnOnce() -> Result<()>,
+    append: impl FnMut(&ShoreEvent) -> Result<(EventWriteOutcome, bool, ConsumerAcknowledgement)>,
+) -> Result<(Vec<OwnedCaptureEventReceipt>, bool)> {
+    let objects = store.join("artifacts/objects");
+    let artifact = objects.join(format!(
+        "{}.json",
+        crate::canonical_hash::portable_sha256_file_stem(artifact_hash),
+    ));
+    for path in [
+        plan_path.to_path_buf(),
+        store.join("operations"),
+        store.to_path_buf(),
+    ] {
+        sync(&path)?;
+    }
+    prepare_artifact()?;
+    for path in [
+        artifact,
+        objects,
+        store.join("artifacts"),
+        store.to_path_buf(),
+    ] {
+        sync(&path)?;
+    }
+    append_plan(plan, append)
+}
+
+fn capture_acknowledgement(
+    events: &[OwnedCaptureEventReceipt],
+    operation_id: &str,
+    existing: bool,
+    diagnostics: &mut Vec<crate::session::ProjectionDiagnostic>,
+) -> WriteAcknowledgementV1 {
+    let created = events
+        .iter()
+        .filter(|event| event.event.outcome == ChangeOperationEventOutcomeV1::Created)
+        .count();
+    let mut derived = DerivedWriteAggregate::default();
+    for event in events {
+        derived.add(event.append_acknowledgement.derived.clone(), []);
+    }
+    let mut acknowledgement = derived.finish(created, events.len() - created, diagnostics);
+    acknowledgement.operation_receipt = if existing {
+        OperationReceiptAcknowledgementV1::existing(operation_id.to_owned())
+    } else {
+        OperationReceiptAcknowledgementV1::recorded(operation_id.to_owned())
+    };
+    acknowledgement
 }
 
 fn append_plan(
     plan: &ChangeOperationPlanV1,
-    mut append: impl FnMut(&ShoreEvent) -> Result<(EventWriteOutcome, bool, serde_json::Value)>,
+    mut append: impl FnMut(&ShoreEvent) -> Result<(EventWriteOutcome, bool, ConsumerAcknowledgement)>,
 ) -> Result<(Vec<OwnedCaptureEventReceipt>, bool)> {
     let mut events = Vec::new();
     for event in &plan.events {
@@ -360,24 +415,7 @@ mod tests {
         let mut shortened = plan.clone();
         shortened.events.pop();
         assert!(validate_retained_plan(&shortened, &original, &material, &descriptor).is_err());
-        let mut calls = 0;
-        let (partial, complete) = append_plan(&plan, |_| {
-            calls += 1;
-            Ok((EventWriteOutcome::Created, calls < 2, serde_json::json!({"appendSettlement": if calls < 2 {"confirmed"} else {"unsettled"}})))
-        })
-        .unwrap();
-        assert_eq!(calls, 2);
-        assert_eq!(partial.len(), 2);
-        assert!(!complete);
-        calls = 0;
-        assert!(
-            append_plan(&plan, |_| {
-                calls += 1;
-                Err(invalid_input("unknown append outcome"))
-            })
-            .is_err()
-        );
-        assert_eq!(calls, 1);
+        preparation_barriers_and_partial_receipts(&plan, repo.path());
         let mut retry = options(repo.path());
         retry.capture = retry.capture.sign_with(VerifyOnlySigner(
             FileEd25519Signer::from_seed([23; 32]).signer_id().clone(),
@@ -399,6 +437,185 @@ mod tests {
         assert_ne!(material.fingerprint, changed.fingerprint);
         assert!(validate_retained_plan(&plan, &original, &changed, &descriptor).is_err());
         assert!(!repo.path().join(".git/pointbreak").exists());
+    }
+
+    fn preparation_barriers_and_partial_receipts(plan: &ChangeOperationPlanV1, root: &Path) {
+        use crate::session::derived_access::product_contract::DerivedAccessProfile;
+        let plan_path = operation_plan_path(root, &plan.operation_id);
+        let artifact_hash = &plan
+            .capture_revision
+            .as_ref()
+            .unwrap()
+            .object_artifact_content_hash;
+        let artifact = root.join("artifacts/objects").join(format!(
+            "{}.json",
+            crate::canonical_hash::portable_sha256_file_stem(artifact_hash),
+        ));
+        let expected = vec![
+            plan_path.clone(),
+            root.join("operations"),
+            root.to_path_buf(),
+            artifact,
+            root.join("artifacts/objects"),
+            root.join("artifacts"),
+            root.to_path_buf(),
+        ];
+        for failed_barrier in 0..expected.len() {
+            let mut visited = Vec::new();
+            let mut appends = 0;
+            let result = append_prepared_plan(
+                root,
+                &plan_path,
+                artifact_hash,
+                plan,
+                |path| {
+                    visited.push(path.to_path_buf());
+                    if visited.len() == failed_barrier + 1 {
+                        Err(invalid_input("preparation barrier failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || Ok(()),
+                |_| {
+                    appends += 1;
+                    Err(invalid_input("append must not run after barrier failure"))
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(visited, expected[..=failed_barrier]);
+            assert_eq!(appends, 0);
+        }
+        let mut visited = Vec::new();
+        let mut appends = 0;
+        let artifact_failure = append_prepared_plan(
+            root,
+            &plan_path,
+            artifact_hash,
+            plan,
+            |path| {
+                visited.push(path.to_path_buf());
+                Ok(())
+            },
+            || Err(invalid_input("artifact preparation failed")),
+            |_| {
+                appends += 1;
+                Err(invalid_input("append must not run"))
+            },
+        );
+        assert!(artifact_failure.is_err());
+        assert_eq!(visited, expected[..3]);
+        assert_eq!(appends, 0);
+        for profile in [
+            DerivedAccessProfile::Off,
+            DerivedAccessProfile::SqliteWalBodylessV1,
+        ] {
+            let mut visited = Vec::new();
+            let mut calls = 0;
+            let (partial, complete) = append_prepared_plan(
+                root,
+                &plan_path,
+                artifact_hash,
+                plan,
+                |path| {
+                    visited.push(path.to_path_buf());
+                    Ok(())
+                },
+                || Ok(()),
+                |_| {
+                    calls += 1;
+                    let finalized = calls < 2;
+                    Ok((
+                        EventWriteOutcome::Created,
+                        finalized,
+                        ConsumerAcknowledgement::new(
+                            profile,
+                            EventWriteOutcome::Created,
+                            finalized,
+                            "a".repeat(64),
+                            finalized.then_some(calls),
+                            (!finalized).then(|| "finalization failed".to_owned()),
+                        ),
+                    ))
+                },
+            )
+            .unwrap();
+            assert_eq!(visited, expected);
+            assert_eq!(calls, 2);
+            assert_eq!(partial.len(), 2);
+            assert!(!complete);
+            let event = serde_json::to_value(&partial[1]).unwrap();
+            assert_eq!(event["outcome"], "created");
+            assert_eq!(
+                event["appendAcknowledgement"]["appendSettlement"],
+                "unsettled"
+            );
+            assert_eq!(
+                event["appendAcknowledgement"]["derived"]["availability"],
+                "unavailable"
+            );
+            assert!(
+                event["appendAcknowledgement"]["derived"]
+                    .get("token")
+                    .is_none()
+            );
+            assert!(event["appendAcknowledgement"]["head"].is_null());
+            assert_eq!(
+                event["appendAcknowledgement"]["detail"],
+                "finalization failed"
+            );
+            let aggregate = serde_json::to_value(capture_acknowledgement(
+                &partial,
+                &plan.operation_id,
+                true,
+                &mut Vec::new(),
+            ))
+            .unwrap();
+            assert_eq!(aggregate["authorityOutcome"], "created");
+            assert_eq!(aggregate["derived"]["availability"], "unavailable");
+            assert!(aggregate["derived"].get("token").is_none());
+            let (completed, complete) = append_plan(plan, |_| {
+                Ok((
+                    EventWriteOutcome::Existing,
+                    true,
+                    ConsumerAcknowledgement::new(
+                        profile,
+                        EventWriteOutcome::Existing,
+                        true,
+                        "b".repeat(64),
+                        Some(3),
+                        None,
+                    ),
+                ))
+            })
+            .unwrap();
+            assert!(complete);
+            let aggregate = serde_json::to_value(capture_acknowledgement(
+                &completed,
+                &plan.operation_id,
+                true,
+                &mut Vec::new(),
+            ))
+            .unwrap();
+            assert_eq!(
+                aggregate["derived"]["availability"],
+                if profile == DerivedAccessProfile::Off {
+                    "off"
+                } else {
+                    "not_observed"
+                }
+            );
+            assert!(aggregate["derived"].get("token").is_none());
+        }
+        let mut calls = 0;
+        assert!(
+            append_plan(plan, |_| {
+                calls += 1;
+                Err(invalid_input("unknown append outcome"))
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
     }
 
     #[test]
