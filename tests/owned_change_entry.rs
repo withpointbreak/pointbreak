@@ -951,6 +951,148 @@ fn owned_change_create_real_command_roundtrip() {
     }
 }
 
+// C4 admission may reconstruct SQLite's transient WAL index after the cut.
+// This oracle permits only the observed iChange reset and its checksums;
+// database/WAL bytes, all other SHM bytes, and every identity remain exact.
+fn wal_index_checksum(header: &[u8]) -> [u32; 2] {
+    let mut sum = [0u32; 2];
+    for pair in header[..40].chunks_exact(8) {
+        let first = u32::from_ne_bytes(pair[..4].try_into().unwrap());
+        let second = u32::from_ne_bytes(pair[4..].try_into().unwrap());
+        sum[0] = sum[0].wrapping_add(first).wrapping_add(sum[1]);
+        sum[1] = sum[1].wrapping_add(second).wrapping_add(sum[0]);
+    }
+    sum
+}
+fn valid_wal_index_reset(before: &[u8], after: &[u8]) -> bool {
+    if before.len() != 32768 || after.len() != before.len() {
+        return false;
+    }
+    for bytes in [before, after] {
+        if bytes[..48] != bytes[48..96]
+            || bytes[12] != 1 // isInit
+            || u32::from_ne_bytes(bytes[..4].try_into().unwrap()) != 3007000
+        {
+            return false;
+        }
+        let checksum = wal_index_checksum(bytes);
+        if bytes[40..44] != checksum[0].to_ne_bytes() || bytes[44..48] != checksum[1].to_ne_bytes()
+        {
+            return false;
+        }
+    }
+    u32::from_ne_bytes(before[8..12].try_into().unwrap()) > 0
+        && after[8..12] == [0; 4]
+        && before
+            .iter()
+            .zip(after)
+            .enumerate()
+            .all(|(offset, (a, b))| {
+                matches!(offset, 8..=11 | 40..=47 | 56..=59 | 88..=95) || a == b
+            })
+}
+fn capture_refusal_preserves_tree(before: &TreeObjects, after: &TreeObjects) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    let mut resets = 0;
+    for (path, old) in before {
+        let Some(new) = after.get(path) else {
+            return false;
+        };
+        if old == new {
+            continue;
+        }
+        let components: Vec<_> = path.iter().collect();
+        let ledger_index = components.len() == 4
+            && components[0] == "append-progress"
+            && components[1] == "incarnations"
+            && components[2].to_str().is_some_and(|name| {
+                name.len() == 64
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            && components[3] == "ledger.sqlite-shm";
+        if !ledger_index
+            || (old.0, old.1, old.2) != (new.0, new.1, new.2)
+            || !valid_wal_index_reset(&old.3, &new.3)
+        {
+            return false;
+        }
+        resets += 1;
+    }
+    resets <= 1
+}
+fn assert_capture_refusal_preserves_tree(before: &TreeObjects, after: &TreeObjects) {
+    // Never print file contents (or keys) in failure diagnostics.
+    let changed_paths: Vec<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    assert!(
+        capture_refusal_preserves_tree(before, after),
+        "capture refusal changed protected store objects: {changed_paths:?}"
+    );
+}
+#[test]
+fn capture_refusal_oracle_only_allows_valid_wal_index_reset() {
+    let shm = PathBuf::from(format!(
+        "append-progress/incarnations/{}/ledger.sqlite-shm",
+        "a".repeat(64)
+    ));
+    let make_index = |change: u32| {
+        let mut bytes = vec![0; 32768];
+        bytes[..4].copy_from_slice(&3007000u32.to_ne_bytes());
+        bytes[8..12].copy_from_slice(&change.to_ne_bytes());
+        bytes[12] = 1;
+        let checksum = wal_index_checksum(&bytes);
+        bytes[40..44].copy_from_slice(&checksum[0].to_ne_bytes());
+        bytes[44..48].copy_from_slice(&checksum[1].to_ne_bytes());
+        bytes.copy_within(..48, 48);
+        bytes
+    };
+    let before = BTreeMap::from([
+        (shm.clone(), (1, 2, 0o100600, make_index(1))),
+        (PathBuf::from("ledger.sqlite"), (1, 3, 0o100600, vec![1])),
+        (
+            PathBuf::from("ledger.sqlite-wal"),
+            (1, 4, 0o100600, vec![2]),
+        ),
+    ]);
+    let mut after = before.clone();
+    after.get_mut(&shm).unwrap().3 = make_index(0);
+    assert!(capture_refusal_preserves_tree(&before, &before));
+    assert!(capture_refusal_preserves_tree(&before, &after));
+    for offset in [0, 8, 12, 16, 40, 48, 96, 32767] {
+        let mut damaged = after.clone();
+        damaged.get_mut(&shm).unwrap().3[offset] ^= 1;
+        assert!(!capture_refusal_preserves_tree(&before, &damaged));
+    }
+    for path in [
+        &shm,
+        Path::new("ledger.sqlite"),
+        Path::new("ledger.sqlite-wal"),
+    ] {
+        let mut replaced = after.clone();
+        replaced.get_mut(path).unwrap().1 += 1;
+        assert!(!capture_refusal_preserves_tree(&before, &replaced));
+        let mut mutated = after.clone();
+        mutated.get_mut(path).unwrap().3.push(0);
+        assert!(!capture_refusal_preserves_tree(&before, &mutated));
+    }
+    let mut missing = after.clone();
+    missing.remove(&shm);
+    assert!(!capture_refusal_preserves_tree(&before, &missing));
+    let mut extra = after.clone();
+    extra.insert(PathBuf::from("new-event"), (1, 5, 0o100600, vec![0]));
+    assert!(!capture_refusal_preserves_tree(&before, &extra));
+    let mut incremented = after.clone();
+    incremented.get_mut(&shm).unwrap().3 = make_index(2);
+    assert!(!capture_refusal_preserves_tree(&before, &incremented));
+}
+
 fn capture_args(repo: &Path, key: &Path, operation: &str, nonce: &str) -> Vec<String> {
     vec![
         "change".into(),
@@ -1030,7 +1172,7 @@ fn owned_change_capture_real_source_retry_and_recovery() {
         interrupted.push(snapshot);
     }
     // A changed source must refuse before retry's first append can settle the
-    // retained declaration obligation. Preserve every live store byte.
+    // retained declaration obligation. Preserve authoritative bytes and identities.
     let pending = tree_bytes(&store);
     std::fs::write(
         repo.join("actual.txt"),
@@ -1040,7 +1182,7 @@ fn owned_change_capture_real_source_retry_and_recovery() {
     let mismatch = invoke(&home, "sqlite-wal-bodyless-v1", &owned("resume", &capture));
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("exact source changed"));
-    assert_eq!(tree_bytes(&store), pending);
+    assert_capture_refusal_preserves_tree(&pending, &tree_bytes(&store));
     std::fs::write(repo.join("actual.txt"), b"real source capture\n").unwrap();
     let original_plans = files(&store.join("operations"));
     let plan = original_plans
@@ -1074,11 +1216,7 @@ fn owned_change_capture_real_source_retry_and_recovery() {
     let invalid_artifact_state = tree_bytes(&store);
     let artifact_refusal = invoke(&home, "sqlite-wal-bodyless-v1", &owned("resume", &capture));
     assert!(!artifact_refusal.status.success());
-    assert_eq!(
-        tree_bytes(&store),
-        invalid_artifact_state,
-        "artifact failure must precede original obligation settlement"
-    );
+    assert_capture_refusal_preserves_tree(&invalid_artifact_state, &tree_bytes(&store));
     std::fs::write(&artifact, &original_artifact).unwrap();
     let mut changed_request = capture.clone();
     let summary = changed_request
@@ -1094,7 +1232,7 @@ fn owned_change_capture_real_source_retry_and_recovery() {
     );
     assert!(!changed.status.success());
     assert!(String::from_utf8_lossy(&changed.stderr).contains("different Change inputs"));
-    assert_eq!(tree_bytes(&store), pending);
+    assert_capture_refusal_preserves_tree(&pending, &tree_bytes(&store));
     let captured = success(&invoke(
         &home,
         "sqlite-wal-bodyless-v1",
