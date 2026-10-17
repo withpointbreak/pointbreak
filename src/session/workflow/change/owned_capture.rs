@@ -65,11 +65,12 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
             "capture source changed before append; restore the retained source or use a new operation id",
         ));
     }
-    let (events, complete) = append_prepared_plan(
+    // Establish all original barriers before releasing preparation; each event
+    // then verifies the same immutable objects under a new complete admission.
+    prepare_capture_plan(
         consumer.store_dir(),
         &plan_path,
         &material.artifact.content_hash,
-        &plan,
         |path| {
             consumer.validate()?;
             fs::File::open(path)
@@ -86,12 +87,38 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
             )?;
             consumer.validate()
         },
-        |event| consumer.append_acknowledged(&plan.operation_id, event),
     )?;
+    let store = consumer.store_dir().to_path_buf();
+    let objects = store.join("artifacts/objects");
+    let artifact = objects.join(format!(
+        "{}.json",
+        crate::canonical_hash::portable_sha256_file_stem(&material.artifact.content_hash)
+    ));
+    let barriers = [
+        plan_path.clone(),
+        store.join("operations"),
+        store.clone(),
+        artifact.clone(),
+        objects,
+        store.join("artifacts"),
+        store.clone(),
+    ];
+    consumer.finish_preparation(
+        options.capture.repo(),
+        &plan.operation_id,
+        &plan.events,
+        &[plan_path, artifact],
+        &barriers,
+    )?;
+    let event_store = crate::session::EventStore::open(&store);
+    let batch = event_store.begin_current_product_batch()?;
+    let (events, complete) = append_plan(&plan, |event| {
+        batch.record_event_once_acknowledged(event)?;
+        crate::session::append_progress::consumer::take_append_result()
+    })?;
     let mut diagnostics = Vec::new();
     let acknowledgement =
         capture_acknowledgement(&events, &plan.operation_id, existing, &mut diagnostics);
-    consumer.validate()?;
     // A different schema intentionally cannot be mistaken for the public
     // currentness-qualified capture receipt. No cursor or visibility token.
     Ok(serde_json::json!({
@@ -128,15 +155,13 @@ struct OwnedCaptureEventReceipt {
 // Freeze the plan before artifact validation/persistence, then repeat the
 // artifact barriers before append. Reuse must repair a previously interrupted
 // file-data or name barrier, under the caller's retained ownership checks.
-fn append_prepared_plan(
+fn prepare_capture_plan(
     store: &Path,
     plan_path: &Path,
     artifact_hash: &str,
-    plan: &ChangeOperationPlanV1,
     mut sync: impl FnMut(&Path) -> Result<()>,
     prepare_artifact: impl FnOnce() -> Result<()>,
-    append: impl FnMut(&ShoreEvent) -> Result<(EventWriteOutcome, bool, ConsumerAcknowledgement)>,
-) -> Result<(Vec<OwnedCaptureEventReceipt>, bool)> {
+) -> Result<()> {
     let objects = store.join("artifacts/objects");
     let artifact = objects.join(format!(
         "{}.json",
@@ -158,6 +183,20 @@ fn append_prepared_plan(
     ] {
         sync(&path)?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn append_prepared_plan(
+    store: &Path,
+    plan_path: &Path,
+    artifact_hash: &str,
+    plan: &ChangeOperationPlanV1,
+    sync: impl FnMut(&Path) -> Result<()>,
+    prepare_artifact: impl FnOnce() -> Result<()>,
+    append: impl FnMut(&ShoreEvent) -> Result<(EventWriteOutcome, bool, ConsumerAcknowledgement)>,
+) -> Result<(Vec<OwnedCaptureEventReceipt>, bool)> {
+    prepare_capture_plan(store, plan_path, artifact_hash, sync, prepare_artifact)?;
     append_plan(plan, append)
 }
 

@@ -473,8 +473,22 @@ pub fn create_change(options: ChangeCreateOptions) -> Result<ChangeOperationRece
         {
             return Err(invalid_input("invalid retained Change-create plan"));
         }
+        let store = consumer.store_dir().to_path_buf();
+        let plan_path = operation_plan_path(&store, &plan.operation_id);
+        let barriers = [plan_path.clone(), store.join("operations"), store.clone()];
+        consumer.finish_preparation(
+            &options.repo,
+            &plan.operation_id,
+            &plan.events,
+            &[plan_path],
+            &barriers,
+        )?;
+        let event_store = crate::session::EventStore::open(&store);
+        let batch = event_store.begin_current_product_batch()?;
         let event = &plan.events[0];
-        let (outcome, complete) = consumer.append(&plan.operation_id, event)?;
+        batch.record_event_once_acknowledged(event)?;
+        let (outcome, complete, _) =
+            crate::session::append_progress::consumer::take_append_result()?;
         return Ok(ChangeOperationReceiptV1 {
             schema: CHANGE_OPERATION_SCHEMA_V1.to_owned(),
             operation_id: plan.operation_id,

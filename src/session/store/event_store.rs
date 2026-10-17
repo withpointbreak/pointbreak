@@ -26,12 +26,18 @@ pub struct EventStore {
     files: Option<LocalEventFiles>,
 }
 
-/// A streaming writer session admitted once against the current product
-/// capability. The authority lock stays held for the session lifetime while
-/// callers supply events one at a time; the session itself owns no event buffer.
+/// Legacy batches retain their original authority span. Enrolled batches keep
+/// detached operation data only and freshly admit each event; neither buffers events.
 pub(crate) struct EventWriteBatch<'a> {
     store: &'a EventStore,
-    _authority: Option<StoreAuthorityLock>,
+    admission: BatchAdmission,
+}
+enum BatchAdmission {
+    Legacy {
+        _authority: Option<StoreAuthorityLock>,
+    },
+    #[cfg(target_os = "macos")]
+    Enrolled(std::rc::Rc<crate::session::append_progress::consumer::PreparedOperation>),
 }
 
 impl EventWriteBatch<'_> {
@@ -48,6 +54,15 @@ impl EventWriteBatch<'_> {
         &self,
         event: &ShoreEvent,
     ) -> Result<EventWriteAcknowledgement> {
+        match &self.admission {
+            #[cfg(target_os = "macos")]
+            BatchAdmission::Enrolled(operation) => {
+                return crate::session::append_progress::consumer::record_prepared(
+                    operation, event,
+                );
+            }
+            BatchAdmission::Legacy { .. } => {}
+        }
         validate_event(event, None)?;
         let bytes = serde_json::to_vec(event)?;
         if let Some(coordinator) = &self.store.coordinator {
@@ -210,10 +225,20 @@ impl EventStore {
             .record_event_once_acknowledged(event)
     }
 
-    /// Admit a current-product writer once, then accept events incrementally
-    /// while one authority lock remains held. Admission point-reads the immutable
-    /// L2 capability pair and never enumerates the Journal.
+    /// Legacy admission holds authority for the batch. A selected enrolled
+    /// operation retains detached preparation and freshly admits each record.
+    /// Both paths avoid enumerating the Journal.
     pub(crate) fn begin_current_product_batch(&self) -> Result<EventWriteBatch<'_>> {
+        #[cfg(target_os = "macos")]
+        if let Some(files) = &self.files
+            && let Some(operation) =
+                crate::session::append_progress::consumer::prepared_for(&files.store_dir)?
+        {
+            return Ok(EventWriteBatch {
+                store: self,
+                admission: BatchAdmission::Enrolled(operation),
+            });
+        }
         let authority = self
             .files
             .as_ref()
@@ -223,7 +248,9 @@ impl EventStore {
         preflight_current_product(self.journal.as_ref())?;
         Ok(EventWriteBatch {
             store: self,
-            _authority: authority,
+            admission: BatchAdmission::Legacy {
+                _authority: authority,
+            },
         })
     }
 
@@ -270,6 +297,13 @@ impl EventStore {
         &self,
         event: &ShoreEvent,
     ) -> Result<EventWriteAcknowledgement> {
+        #[cfg(target_os = "macos")]
+        if let Some(files) = &self.files
+            && let Some(operation) =
+                crate::session::append_progress::consumer::prepared_for(&files.store_dir)?
+        {
+            return crate::session::append_progress::consumer::record_prepared(&operation, event);
+        }
         let _authority = self
             .files
             .as_ref()

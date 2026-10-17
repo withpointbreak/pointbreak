@@ -307,3 +307,14 @@ empty retained parent in `POINTBREAK_CONSUMER_FIXTURE`, exact source/caller revi
 approved macOS diagnostic readiness. Its two profile cases exercise real parsing/signing,
 original-plan retry, interruption/settlement, absent projection, off mode and strict refusal.
 These controls do not replace default/full-suite, Windows, Inspector or final qualification.
+
+The private `resume-step-events` mode uses the same whole-process owner and real
+create/initial-capture handler. After each record releases its complete event admission,
+it emits `private-change-step:` on stderr and waits at most 30 seconds for one newline
+on stdin. The actual batch remains alive; an error marks the command stopped before its
+step. This explicit diagnostic never grants ownership to an embedding host.
+`tests/support/c5_owned_batch.rs` specifies separately owned same-clone A1/B1/A2/A3
+publication, original-plan retry, and gap refusal with error-path cleanup. Its interleaving
+case requires `longitudinal-counting`; counter context labels are test fixtures, not
+qualification execution identities. Run these ignored native controls only after exact
+source/caller review and separately admitted dependency, target and capacity readiness.

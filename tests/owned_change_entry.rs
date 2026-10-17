@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+#[path = "support/c5_owned_batch.rs"]
+mod c5_owned_batch;
+
 #[path = "support/owned_inspector_controls.rs"]
 mod inspector_controls;
 
