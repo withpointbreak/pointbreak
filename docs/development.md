@@ -31,10 +31,16 @@ It does not change the platform restrictions on individual entries.
 
 The internal vendored SQLite dependency and its macOS/Windows private ABI remain
 in the default dependency closure; disabling the command feature does not restore
-unmodified upstream SQLite. That native build deliberately rejects compiler
-wrappers, non-empty `RUSTC_WRAPPER`, externally supplied C/preprocessor flags,
-and `SQLITE_*` environment overrides (including unrelated names such as
-`SQLITE_HISTORY`). Use a clean build environment for this experimental branch.
+unmodified upstream SQLite. Rust and C compiler caches are supported as trusted
+build tools. For kache, use Cargo's `rustc-wrapper = "kache"` with `HOST_CC="kache cc"`,
+`HOST_CXX="kache c++"` and `CC_KNOWN_WRAPPER_CUSTOM="kache"`. The native guard validates
+cc's resolved command, including arguments that cc stores separately for wrappers;
+it does not certify executable identity from a basename. Extra compiler arguments,
+external C/preprocessor flags and `SQLITE_*` environment overrides (including
+`SQLITE_HISTORY`) remain rejected when the build script runs. Feature, bundled-source, target, required-macro
+and C ABI checks are unchanged. `just sqlite-build-admission-test` exercises the
+actual build-script boundary with kache and rejected inputs, using this worktree's
+own target directory and retaining its logs.
 See `vendor/libsqlite3-sys/PATCH-NOTES.md` for the remaining native obligations.
 
 | Change surface | Minimum local gate | Add when applicable | Expected outcome |

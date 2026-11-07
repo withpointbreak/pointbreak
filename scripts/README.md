@@ -20,6 +20,23 @@ help, or an owning workflow says to do so.
 - A self-test proves local mechanics. It does not prove that a public release or remote endpoint
   exists.
 
+## SQLite build admission
+
+`just sqlite-build-admission-test` runs `sqlite-build-admission.selftest.py` with
+installed Cargo, Rust and kache on a supported native host. It builds only the
+vendored libsqlite3-sys package through Cargo with wrapped C compilation and
+rejected configuration/argument inputs. Negative probes change the cc-tracked
+`HOST_CC` spelling with trailing whitespace (which cc trims) to require ordinary
+build-script invalidation. The test does not bypass kache's build-script launcher
+or manufacture Cargo feature/target environment values. The arbitrary `SQLITE_*`
+enumeration test establishes rejection on fresh execution, not automatic cache
+invalidation for every previously absent environment variable.
+It retains stdout, stderr, probe outputs and `result.json` in the current
+worktree's `target/sqlite-build-admission/` directory. It does not clean caches,
+share targets, access stores or qualify native ownership. A failure means either
+Cargo/tool setup failed or a specific positive/negative admission contract broke;
+inspect the named retained logs. Run `just check` separately for the root Rust gate.
+
 ## Acquisition and installer contracts
 
 | Script | Preferred entrypoint | Mutates | Expected result | Failure usually means |
