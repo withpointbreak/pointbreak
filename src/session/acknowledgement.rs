@@ -414,6 +414,13 @@ mod tests {
         ),
     ];
 
+    // Private receipts returned as JSON values have no named top-level result
+    // struct, but remain acknowledgement producers subject to the same guards.
+    const JSON_VALUE_PRODUCERS: &[(&str, &str)] = &[(
+        "change/owned_capture.rs",
+        "pointbreak.owned-change-capture-receipt.v1",
+    )];
+
     #[test]
     fn acknowledgement_all_public_field_types() {
         use crate::session::*;
@@ -524,10 +531,15 @@ mod tests {
             .collect();
         assert_eq!(
             sites,
-            PRODUCERS.iter().map(|row| Path::new(row.0)).collect()
+            PRODUCERS
+                .iter()
+                .map(|row| Path::new(row.0))
+                .chain(JSON_VALUE_PRODUCERS.iter().map(|row| Path::new(row.0)))
+                .collect()
         );
-        assert_eq!(sites.len(), 13);
+        assert_eq!(sites.len(), 14);
         assert_eq!(PRODUCERS.len(), 18);
+        assert_eq!(JSON_VALUE_PRODUCERS.len(), 1);
         assert_eq!(
             PRODUCERS
                 .iter()
@@ -556,6 +568,13 @@ mod tests {
                     "missing schema {schema}"
                 );
             }
+        }
+        for (file, schema) in JSON_VALUE_PRODUCERS {
+            let source = std::fs::read_to_string(workflow.join(file)).unwrap();
+            assert!(
+                product_region(&source).contains(&format!("\"{schema}\"")),
+                "missing JSON receipt schema {schema} in {file}"
+            );
         }
     }
 
@@ -604,8 +623,12 @@ mod tests {
         // Built by concatenation so this guard never matches its own source.
         let fold = concat!("SessionState::", "from_events(");
         let workflow = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/session/workflow");
-        let producer_files: BTreeSet<_> = PRODUCERS.iter().map(|row| row.0).collect();
-        assert_eq!(producer_files.len(), 13);
+        let producer_files: BTreeSet<_> = PRODUCERS
+            .iter()
+            .map(|row| row.0)
+            .chain(JSON_VALUE_PRODUCERS.iter().map(|row| row.0))
+            .collect();
+        assert_eq!(producer_files.len(), 14);
         let mut offenders = Vec::new();
         for file in producer_files {
             let source = std::fs::read_to_string(workflow.join(file)).unwrap();
