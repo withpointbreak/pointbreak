@@ -761,7 +761,7 @@ fn event_gap() -> Result<()> {
     // SAFETY: one live stack pollfd, synchronous main thread, bounded diagnostic wait.
     let ready = unsafe { libc::poll(&mut poll, 1, 30_000) };
     let mut byte = [0];
-    if ready != 1 || std::io::stdin().read_exact(&mut byte).is_err() || byte != [b'\n'] {
+    if ready != 1 || std::io::stdin().read_exact(&mut byte).is_err() || byte != *b"\n" {
         COMMAND.with(|slot| {
             if let Some(state) = slot.borrow_mut().as_mut() {
                 state.progress.stopped = true;

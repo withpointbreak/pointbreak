@@ -959,7 +959,7 @@ fn owned_change_create_real_command_roundtrip() {
 // database/WAL bytes, all other SHM bytes, and every identity remain exact.
 fn wal_index_checksum(header: &[u8]) -> [u32; 2] {
     let mut sum = [0u32; 2];
-    for pair in header[..40].chunks_exact(8) {
+    for pair in header[..40].as_chunks::<8>().0 {
         let first = u32::from_ne_bytes(pair[..4].try_into().unwrap());
         let second = u32::from_ne_bytes(pair[4..].try_into().unwrap());
         sum[0] = sum[0].wrapping_add(first).wrapping_add(sum[1]);

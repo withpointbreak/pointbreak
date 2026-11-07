@@ -208,6 +208,9 @@ pub use capture::{
     CaptureDiffstat, CaptureOptions, CaptureResult, CommitRangeSpec, RootCommitSpec, StagedSpec,
     UnstagedSpec, WorktreeSpec, capture_review, capture_worktree_review, diffstat_from_files,
 };
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use change::capture_owned_change_revision;
 pub use change::{
     CHANGE_OPERATION_SCHEMA_V1, ChangeAdvanceV1, ChangeCaptureOptions, ChangeCaptureReceiptV1,
     ChangeCaptureRevisionV1, ChangeCreateOptions, ChangeLinkOptions, ChangeMembershipOptions,
@@ -1481,7 +1484,3 @@ mod interaction_attribution_tests {
         );
     }
 }
-
-#[cfg(target_os = "macos")]
-#[doc(hidden)]
-pub use change::capture_owned_change_revision;
