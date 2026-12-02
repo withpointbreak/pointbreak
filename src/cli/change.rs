@@ -538,7 +538,7 @@ pub(super) fn run(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn run_owned_mutation(
     args: ChangeArgs,
     stdout: &mut dyn Write,
@@ -570,7 +570,7 @@ fn run_create(
         ChangeCreateOptions::new(&args.repo, args.operation_id, descriptor),
     );
     let receipt = create_change(options)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if let Some(diagnostic) = pointbreak::session::take_owned_change_diagnostic() {
         writeln!(stderr, "private-change-ack: {diagnostic}")?;
     }
@@ -752,7 +752,7 @@ fn run_change_capture_mode(
             artifact_hash,
         )?);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if owned {
         let receipt = pointbreak::session::capture_owned_change_revision(operation)?;
         common::surface_best_effort_skip(&skip, stderr);

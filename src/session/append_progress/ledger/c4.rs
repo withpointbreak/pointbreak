@@ -716,7 +716,7 @@ fn validate_change(c: &Change, profile: ScopeProfile) -> Result<()> {
     Ok(())
 }
 fn boundary(at: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     super::super::consumer::boundary(at)?;
     #[cfg(test)]
     {
@@ -1148,7 +1148,7 @@ pub(in crate::session::append_progress) fn admit(
 
 /// Constant-size replacement proof under the existing publication lock. No
 /// history census, derived repair or obligation settlement occurs here.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session::append_progress) fn validate_capture_prefix(
     root: &NativeRootHandle,
     guard: &StoreAuthorityLock,

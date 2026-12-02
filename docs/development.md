@@ -335,3 +335,24 @@ publication, original-plan retry, and gap refusal with error-path cleanup. Its i
 case requires `longitudinal-counting`; counter context labels are test fixtures, not
 qualification execution identities. Run these ignored native controls only after exact
 source/caller review and separately admitted dependency, target and capacity readiness.
+
+### Experimental repository-backed capture on Windows
+
+The private Windows Change entry admits initial capture on a disposable, clone-local Git
+repository on fixed local NTFS. Provision the empty store at the resolved Git common
+directory's `pointbreak` child with the enrolled store's protected owner DACL. The
+command uses the existing owned-process, authority-lock, enrollment and append path.
+Selection, advancing capture and Inspector require separate Windows reader qualification.
+
+* Acquire the stable lock in the physical Git common directory. Retain the ancestry,
+  common directory, lock, worktree and store handles. Validate volume and file IDs,
+  object kinds and the absence of reparse points. Re-resolve repository controls under
+  that admission before each signed event. Contention refuses before publication.
+* Flush the exact signed plan and captured object through writable handles. Flush each
+  parent directory back to the admitted store and the store entry's Git common
+  directory. Recheck the names against the retained handle identities. A failed flush
+  or a changed object stops publication and preserves the original retry inputs.
+* The focused test interrupts after durable presence, starts a fresh process, and checks
+  the same signed bytes and original attempt through completion and duplicate retry.
+  The durability boundary is process termination with NTFS and the operating system
+  still running. Run the test in the non-elevated repository owner's console.

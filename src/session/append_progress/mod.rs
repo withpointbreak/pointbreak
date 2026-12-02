@@ -100,7 +100,7 @@ pub(super) use test_fixture::fixture_acl;
 #[cfg(test)]
 pub(crate) use test_fixture::test_root;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) mod consumer;
 
 /// Meter resource bytes only during an admitted owned data invocation. Ordinary

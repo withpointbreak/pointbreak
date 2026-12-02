@@ -126,6 +126,25 @@ fn capture_physical_root(root: &Path, durability: bool) -> Result<NativeRootHand
     }
 }
 
+#[cfg(windows)]
+pub(super) fn repository_root(path: &Path) -> Result<NativeRootHandle> {
+    use crate::session::store::family_topology::ntfs;
+    super::owner::require_quiescent()?;
+    let supplied = std::path::absolute(path).map_err(native_error)?;
+    let directory = ntfs::open(&supplied, true, false, false)?;
+    ntfs::require_fixed_ntfs(&directory)?;
+    let canonical = supplied.canonicalize().map_err(native_error)?;
+    let ancestors = retain_ancestors(&supplied, &canonical)?;
+    let handle = NativeRootHandle {
+        directory,
+        ancestors,
+        supplied,
+        canonical,
+    };
+    handle.validate_live()?;
+    Ok(handle)
+}
+
 pub(super) fn sync_progress_files(root: &NativeRootHandle, database: &Path) -> Result<()> {
     #[cfg(any(target_os = "macos", windows))]
     {

@@ -110,6 +110,12 @@ pub unsafe fn enter_owned_change_command(
     step_events: bool,
     terminate: fn(owner::OwnedProcessFailure) -> !,
 ) -> Result<OwnedChangeCommand> {
+    #[cfg(windows)]
+    if step_events {
+        return Err(refuse(
+            "interactive event stepping is unavailable on Windows",
+        ));
+    }
     enrollment::validate_request(&request, true, "review_change_revision_progress_v1")?;
     // SAFETY: inherited from the audited main branch's whole-process contract.
     let permit = unsafe { owner::OwnedProcessPermit::enter(terminate) }?;
@@ -200,6 +206,7 @@ pub(in crate::session) struct CaptureAnchor {
 
 /// Read before opening any mutation/clone guard. Returned values contain no
 /// native owner; the new authority admission must validate the detached anchor.
+#[cfg(target_os = "macos")]
 pub(in crate::session) fn capture_anchor(
     repo: &Path,
     actor: &str,
@@ -227,6 +234,10 @@ pub(in crate::session) fn capture_anchor(
 
 pub(in crate::session) struct Consumer {
     _binding: BindingScope,
+    #[cfg(windows)]
+    prepared_directories: Vec<File>,
+    #[cfg(windows)]
+    _pinned_store: File,
     authority: StoreAuthorityLock,
     named_authority: File,
     root: native::NativeRootHandle,
@@ -345,6 +356,35 @@ impl Consumer {
         }
         clone.validate(common.common_dir())?;
         let canonical = resolved.store_dir().to_path_buf();
+        #[cfg(windows)]
+        let pinned_store = {
+            use std::os::windows::io::AsHandle as _;
+
+            use crate::session::store::family_topology::ntfs;
+            // Only the operator provisions the protected, disposable store root.
+            let file = ntfs::open(&canonical, true, true, false)?;
+            ntfs::require_fixed_ntfs(&file)?;
+            native::windows_acl::borrowed_private_descriptor(
+                file.as_handle(),
+                &canonical,
+                native::private_acl::Kind::Root,
+            )?;
+            let parent = ntfs::open(common.common_dir(), true, true, false)?;
+            if file_identity(&parent)?
+                != file_identity(
+                    clone
+                        .retained_directories()
+                        .last()
+                        .ok_or_else(|| refuse("missing Git common directory"))?
+                        .1,
+                )?
+            {
+                return Err(refuse("Git common directory changed"));
+            }
+            parent.sync_all().map_err(io)?;
+            file
+        };
+        #[cfg(target_os = "macos")]
         match fs::symlink_metadata(&canonical) {
             Ok(_) => {}
             Err(error) if provision && error.kind() == std::io::ErrorKind::NotFound => {
@@ -355,10 +395,40 @@ impl Consumer {
             }
             Err(error) => return Err(io(error)),
         }
+        #[cfg(windows)]
+        let repository = {
+            let worktree = crate::paths::RepositoryPaths::resolve(repo)?;
+            let handle = native::repository_root(worktree.worktree_root())?;
+            let dot_git = crate::session::store::family_topology::ntfs::open(
+                &worktree.worktree_root().join(".git"),
+                true,
+                false,
+                false,
+            )?;
+            if file_identity(&dot_git)?
+                != file_identity(
+                    clone
+                        .retained_directories()
+                        .last()
+                        .ok_or_else(|| refuse("missing Git common directory"))?
+                        .1,
+                )?
+            {
+                return Err(refuse(
+                    "Windows initial capture requires a clone-local Git common directory",
+                ));
+            }
+            handle
+        };
+        #[cfg(target_os = "macos")]
         let repository =
             native::read_root(crate::paths::RepositoryPaths::resolve(repo)?.worktree_root())?;
         let root = native::physical_root(&canonical)?;
         let canonical = native::root_snapshot(&root)?.canonical;
+        #[cfg(windows)]
+        if file_identity(&pinned_store)? != file_identity(native::retained_root_file(&root)?)? {
+            return Err(refuse("physical store root changed during admission"));
+        }
         let named_authority =
             open_identity_path(&canonical.join("authority.writer.lock"), false, provision)?;
         let witness = file_identity(&named_authority)?;
@@ -377,6 +447,10 @@ impl Consumer {
         // No fallible call occurs between installing cleanup and owning it.
         let value = Self {
             _binding: binding,
+            #[cfg(windows)]
+            prepared_directories: Vec::new(),
+            #[cfg(windows)]
+            _pinned_store: pinned_store,
             authority,
             named_authority,
             root,
@@ -391,6 +465,41 @@ impl Consumer {
         value.validate()?;
         Ok(value)
     }
+    #[cfg(windows)]
+    pub(in crate::session) fn with_preparation_directories(
+        mut self,
+        capture: bool,
+    ) -> Result<Self> {
+        use crate::session::store::family_topology::ntfs;
+        let paths: &[&str] = if capture {
+            &["operations", "artifacts", "artifacts/objects"]
+        } else {
+            &["operations"]
+        };
+        for leaf in paths {
+            let path = self.canonical.join(leaf);
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(io(error)),
+            }
+            self.prepared_directories
+                .push(ntfs::open(&path, true, false, false)?);
+        }
+        Ok(self)
+    }
+
+    pub(in crate::session) fn sync_preparation(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        let directory = fs::symlink_metadata(path).map_err(io)?.is_dir();
+        let file = barrier_handle(path, directory)?;
+        file.sync_all().map_err(io)?;
+        if file_identity(&file)? != file_identity(&open_identity_path(path, directory, false)?)? {
+            return Err(refuse("capture preparation object changed during flush"));
+        }
+        self.validate()
+    }
+
     pub(in crate::session) fn store_dir(&self) -> &Path {
         &self.canonical
     }
@@ -497,6 +606,13 @@ impl Consumer {
                 Ok((relative, directory, file_identity(&file)?))
             })
             .collect::<Result<Vec<_>>>()?;
+        // On Windows, pin the containing names before opening their children.
+        #[cfg(windows)]
+        let barriers = {
+            let mut barriers = barriers;
+            barriers.sort_by_key(|(path, directory, _)| (!*directory, path.components().count()));
+            barriers
+        };
         let prepared = Rc::new(PreparedOperation {
             repo: repo.to_path_buf(),
             store: self.canonical.clone(),
@@ -526,6 +642,13 @@ impl Consumer {
 fn io(error: std::io::Error) -> ShoreError {
     ShoreError::Message(error.to_string())
 }
+fn barrier_handle(path: &Path, directory: bool) -> Result<File> {
+    #[cfg(windows)]
+    return crate::session::store::family_topology::ntfs::open(path, directory, true, false);
+    #[cfg(target_os = "macos")]
+    open_identity_path(path, directory, false)
+}
+
 fn acquire_existing(
     root: &Path,
     deadline: Instant,
@@ -720,7 +843,7 @@ pub(in crate::session) fn record_prepared(
             .barriers
             .iter()
             .map(|(relative, directory, identity)| {
-                let file = open_identity_path(&scope.canonical.join(relative), *directory, false)?;
+                let file = barrier_handle(&scope.canonical.join(relative), *directory)?;
                 if file_identity(&file)? != *identity {
                     return Err(refuse("preparation barrier object changed"));
                 }
@@ -732,6 +855,11 @@ pub(in crate::session) fn record_prepared(
                 return Err(refuse("original signed plan or artifact changed"));
             }
         }
+        #[cfg(windows)]
+        for file in barriers.iter().rev() {
+            file.sync_all().map_err(io)?;
+        }
+        #[cfg(target_os = "macos")]
         for file in &barriers {
             file.sync_all().map_err(io)?;
         }
@@ -801,6 +929,17 @@ pub(in crate::session) fn record_prepared(
 
 // Explicit private caller control; no owner can be acquired through this input.
 // The actual batch remains on the stack while its completed event owns no handles.
+#[cfg(windows)]
+fn event_gap() -> Result<()> {
+    COMMAND.with(|slot| {
+        if slot.borrow().as_ref().is_some_and(|s| s.step_events) {
+            return Err(refuse("unsupported event stepping"));
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn event_gap() -> Result<()> {
     let step = COMMAND.with(|slot| {
         let state = slot.borrow();

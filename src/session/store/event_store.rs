@@ -36,7 +36,7 @@ enum BatchAdmission {
     Legacy {
         _authority: Option<StoreAuthorityLock>,
     },
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Enrolled(std::rc::Rc<crate::session::append_progress::consumer::PreparedOperation>),
 }
 
@@ -55,7 +55,7 @@ impl EventWriteBatch<'_> {
         event: &ShoreEvent,
     ) -> Result<EventWriteAcknowledgement> {
         match &self.admission {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             BatchAdmission::Enrolled(operation) => {
                 return crate::session::append_progress::consumer::record_prepared(
                     operation, event,
@@ -146,7 +146,7 @@ impl EventStore {
         prepared: &PreparedProgressEvent,
     ) -> Result<EventWriteOutcome> {
         let root = permit.authorize(prepared)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         crate::session::append_progress::consumer::validate_publication(root)?;
         Self::open(root).publish_validated_event(&prepared.event, &prepared.bytes)
     }
@@ -229,7 +229,7 @@ impl EventStore {
     /// operation retains detached preparation and freshly admits each record.
     /// Both paths avoid enumerating the Journal.
     pub(crate) fn begin_current_product_batch(&self) -> Result<EventWriteBatch<'_>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(files) = &self.files
             && let Some(operation) =
                 crate::session::append_progress::consumer::prepared_for(&files.store_dir)?
@@ -297,7 +297,7 @@ impl EventStore {
         &self,
         event: &ShoreEvent,
     ) -> Result<EventWriteAcknowledgement> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(files) = &self.files
             && let Some(operation) =
                 crate::session::append_progress::consumer::prepared_for(&files.store_dir)?

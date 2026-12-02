@@ -345,7 +345,7 @@ fn private_audit_command(_: Vec<std::ffi::OsString>) -> ExitCode {
     ExitCode::from(2)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     fn terminal(_: pointbreak::session::OwnedProcessFailure) -> ! {
         // SAFETY: this branch owns the disposable process; never unwind.
@@ -386,8 +386,8 @@ fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
         }
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn private_change_command(_: Vec<std::ffi::OsString>) -> ExitCode {
-    eprintln!("private Change consumer is admitted only for macOS development");
+    eprintln!("private Change consumer unavailable on this platform");
     ExitCode::from(2)
 }

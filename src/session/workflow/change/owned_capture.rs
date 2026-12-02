@@ -1,6 +1,7 @@
 //! Experimental capture under the binary's whole-command owner.
 //! The immutable operation plan is recovery state; C4 remains the sole publisher.
 use super::*;
+#[cfg(target_os = "macos")]
 mod replacement;
 use crate::model::{EngagementType, ReviewTargetRef, TargetRef};
 use crate::session::append_progress::consumer::{Consumer, ConsumerAcknowledgement};
@@ -23,7 +24,12 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
         &options.transition,
         ChangeCaptureTransitionV1::Advance { .. }
     ) {
+        #[cfg(target_os = "macos")]
         return replacement::capture(options);
+        #[cfg(windows)]
+        return Err(invalid_input(
+            "Windows enrolled capture currently admits an initial Revision only",
+        ));
     }
     validate_operation_id(&options.operation_id)?;
     let descriptor = initial_descriptor(&options)?;
@@ -33,6 +39,8 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
         options.capture.signing().required_progress_signer()?,
         writer_from_options(options.capture.repo(), options.capture.actor_id()),
     )?;
+    #[cfg(windows)]
+    let consumer = consumer.with_preparation_directories(true)?;
     let repo = crate::git::git_worktree_root(options.capture.repo())?;
     let material = prepare_capture_material(&repo, &options.capture)?;
     let request_hash = operation_request_hash(
@@ -91,13 +99,7 @@ fn execute_capture(
         consumer.store_dir(),
         &plan_path,
         &material.artifact.content_hash,
-        |path| {
-            consumer.validate()?;
-            fs::File::open(path)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| io_error("sync owned capture preparation", path, error))?;
-            consumer.validate()
-        },
+        |path| consumer.sync_preparation(path),
         || {
             consumer.validate()?;
             crate::session::object_artifact::write_prepared_object_artifact_to(

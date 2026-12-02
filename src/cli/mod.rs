@@ -164,7 +164,7 @@ pub(crate) fn run_main() -> ExitCode {
     with_process_io(|stdout, stderr| run_with_io(std::env::args_os(), stdout, stderr))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) fn run_owned_change(arguments: Vec<OsString>) -> ExitCode {
     with_process_io(|stdout, stderr| {
         let raw_args: Vec<_> = std::iter::once(OsString::from("pointbreak"))
@@ -202,7 +202,7 @@ pub(crate) fn run_owned_change(arguments: Vec<OsString>) -> ExitCode {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn dispatch_owned_change(
     cli: Cli,
     stdout: &mut dyn Write,

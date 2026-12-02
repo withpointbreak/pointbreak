@@ -524,7 +524,7 @@ pub(crate) fn resolve_store(repo: impl AsRef<Path>) -> Result<StoreResolution> {
     resolve_store_with_derived_access_profile(repo, derived_access_profile)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn resolve_owned_change_store(
     repo: &Path,
     clone: &super::family_topology::CloneBindingGuard,

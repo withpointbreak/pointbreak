@@ -32,9 +32,9 @@ use crate::session::{
     writer_from_options,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod owned_capture;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[doc(hidden)]
 pub use owned_capture::capture_owned_change_revision;
 
@@ -442,7 +442,7 @@ impl_change_signing_options!(
 
 pub fn create_change(options: ChangeCreateOptions) -> Result<ChangeOperationReceiptV1> {
     validate_operation_id(&options.operation_id)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if crate::session::append_progress::consumer::selected() {
         if !matches!(
             options.identity_descriptor,
@@ -457,15 +457,15 @@ pub fn create_change(options: ChangeCreateOptions) -> Result<ChangeOperationRece
             options.signing.required_progress_signer()?,
             writer_from_options(&options.repo, options.actor_id.as_ref()),
         )?;
+        #[cfg(windows)]
+        let consumer = consumer.with_preparation_directories(false)?;
         let plan = prepare_create_plan(&options, consumer.store_dir())?;
         // File and parent-directory barriers retain the original plan on retry.
         for path in [
             consumer.store_dir().join("operations"),
             consumer.store_dir().to_path_buf(),
         ] {
-            fs::File::open(&path)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| io_error("sync Change operation plan directory", &path, error))?;
+            consumer.sync_preparation(&path)?;
         }
         if plan.events.len() != 1
             || plan.capture_revision.is_some()

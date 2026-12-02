@@ -97,7 +97,7 @@ pub fn take_derived_write_diagnostics() -> Vec<ProjectionDiagnostic> {
         })
         .collect()
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[doc(hidden)]
 pub use append_progress::consumer::{
     OwnedChangeCommand, enter_owned_change_command, take_owned_change_diagnostic,
@@ -186,7 +186,7 @@ pub(crate) use store::{
     worktree_fingerprint_for_files,
 };
 pub(in crate::session) use store::{body_artifact, fingerprint, object_artifact, store_init};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[doc(hidden)]
 pub use workflow::capture_owned_change_revision;
 pub use workflow::review_summary::{
