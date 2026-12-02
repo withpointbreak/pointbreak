@@ -15,6 +15,7 @@ pub(in crate::session) use ledger::{
     ProjectionRequestWitnesses, with_projection_phase, with_published_projection,
     with_staging_projection,
 };
+#[cfg(target_os = "macos")]
 pub(crate) use read::ProgressReadFence;
 #[cfg(target_os = "macos")]
 pub(in crate::session) use read::ReadContext;
