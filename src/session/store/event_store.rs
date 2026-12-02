@@ -26,12 +26,18 @@ pub struct EventStore {
     files: Option<LocalEventFiles>,
 }
 
-/// A streaming writer session admitted once against the current product
-/// capability. The authority lock stays held for the session lifetime while
-/// callers supply events one at a time; the session itself owns no event buffer.
+/// Legacy batches retain their original authority span. Enrolled batches keep
+/// detached operation data only and freshly admit each event; neither buffers events.
 pub(crate) struct EventWriteBatch<'a> {
     store: &'a EventStore,
-    _authority: Option<StoreAuthorityLock>,
+    admission: BatchAdmission,
+}
+enum BatchAdmission {
+    Legacy {
+        _authority: Option<StoreAuthorityLock>,
+    },
+    #[cfg(target_os = "macos")]
+    Enrolled(std::rc::Rc<crate::session::append_progress::consumer::PreparedOperation>),
 }
 
 impl EventWriteBatch<'_> {
@@ -48,6 +54,15 @@ impl EventWriteBatch<'_> {
         &self,
         event: &ShoreEvent,
     ) -> Result<EventWriteAcknowledgement> {
+        match &self.admission {
+            #[cfg(target_os = "macos")]
+            BatchAdmission::Enrolled(operation) => {
+                return crate::session::append_progress::consumer::record_prepared(
+                    operation, event,
+                );
+            }
+            BatchAdmission::Legacy { .. } => {}
+        }
         validate_event(event, None)?;
         let bytes = serde_json::to_vec(event)?;
         if let Some(coordinator) = &self.store.coordinator {
@@ -58,6 +73,23 @@ impl EventWriteBatch<'_> {
         self.store
             .publish_validated_event(event, &bytes)
             .map(EventWriteAcknowledgement::off)
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+/// Immutable serialization prepared before the private durable append intent.
+/// Construction validates through the same validator as the existing writer.
+pub(crate) struct PreparedProgressEvent {
+    event: ShoreEvent,
+    bytes: Vec<u8>,
+}
+#[cfg(any(target_os = "macos", windows))]
+impl PreparedProgressEvent {
+    pub(crate) fn event(&self) -> &ShoreEvent {
+        &self.event
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -92,6 +124,33 @@ impl LocalEventFiles {
 }
 
 impl EventStore {
+    fn refuse_progress_profile(&self) -> Result<()> {
+        if let Some(files) = &self.files {
+            crate::session::store::capabilities::refuse_progress_store(&files.store_dir)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn prepare_owned_progress_event(event: ShoreEvent) -> Result<PreparedProgressEvent> {
+        validate_event(&event, None)?;
+        let bytes = serde_json::to_vec(&event)?;
+        Ok(PreparedProgressEvent { event, bytes })
+    }
+
+    /// Private C4 only: the consumed permit supplies actual held root authority,
+    /// matching durable intent/receipt and one publication of these exact bytes.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn publish_owned_progress_event(
+        permit: crate::session::append_progress::PublicationPermit<'_, '_>,
+        prepared: &PreparedProgressEvent,
+    ) -> Result<EventWriteOutcome> {
+        let root = permit.authorize(prepared)?;
+        #[cfg(target_os = "macos")]
+        crate::session::append_progress::consumer::validate_publication(root)?;
+        Self::open(root).publish_validated_event(&prepared.event, &prepared.bytes)
+    }
+
     pub fn open(store_dir: impl AsRef<Path>) -> Self {
         let store_dir = store_dir.as_ref().to_path_buf();
         Self {
@@ -166,19 +225,32 @@ impl EventStore {
             .record_event_once_acknowledged(event)
     }
 
-    /// Admit a current-product writer once, then accept events incrementally
-    /// while one authority lock remains held. Admission point-reads the immutable
-    /// L2 capability pair and never enumerates the Journal.
+    /// Legacy admission holds authority for the batch. A selected enrolled
+    /// operation retains detached preparation and freshly admits each record.
+    /// Both paths avoid enumerating the Journal.
     pub(crate) fn begin_current_product_batch(&self) -> Result<EventWriteBatch<'_>> {
+        #[cfg(target_os = "macos")]
+        if let Some(files) = &self.files
+            && let Some(operation) =
+                crate::session::append_progress::consumer::prepared_for(&files.store_dir)?
+        {
+            return Ok(EventWriteBatch {
+                store: self,
+                admission: BatchAdmission::Enrolled(operation),
+            });
+        }
         let authority = self
             .files
             .as_ref()
             .map(|files| StoreAuthorityLock::acquire(&files.store_dir))
             .transpose()?;
+        self.refuse_progress_profile()?;
         preflight_current_product(self.journal.as_ref())?;
         Ok(EventWriteBatch {
             store: self,
-            _authority: authority,
+            admission: BatchAdmission::Legacy {
+                _authority: authority,
+            },
         })
     }
 
@@ -196,6 +268,7 @@ impl EventStore {
             .as_ref()
             .map(|files| StoreAuthorityLock::acquire(&files.store_dir))
             .transpose()?;
+        self.refuse_progress_profile()?;
         preflight_current_product(self.journal.as_ref())?;
         validate_event(event, None)?;
         let bytes = serde_json::to_vec(event)?;
@@ -224,11 +297,19 @@ impl EventStore {
         &self,
         event: &ShoreEvent,
     ) -> Result<EventWriteAcknowledgement> {
+        #[cfg(target_os = "macos")]
+        if let Some(files) = &self.files
+            && let Some(operation) =
+                crate::session::append_progress::consumer::prepared_for(&files.store_dir)?
+        {
+            return crate::session::append_progress::consumer::record_prepared(&operation, event);
+        }
         let _authority = self
             .files
             .as_ref()
             .map(|files| StoreAuthorityLock::acquire(&files.store_dir))
             .transpose()?;
+        self.refuse_progress_profile()?;
         preflight_change_writer(self.journal.as_ref())?;
         validate_event(event, None)?;
         let bytes = serde_json::to_vec(event)?;
@@ -253,6 +334,7 @@ impl EventStore {
         // and a module-scope import would be unused in a non-test build.
         use crate::session::store::capabilities::inspect_journal_records;
 
+        self.refuse_progress_profile()?;
         preflight_change_writer(self.journal.as_ref())?;
         inspect_journal_records(self.journal.as_ref())?
             .event_entries
@@ -460,6 +542,7 @@ impl EventStore {
     /// guard, so two simultaneously live histories are counted as two rather
     /// than one setter silently replacing the other.
     pub(crate) fn list_events_untracked(&self) -> Result<Vec<ShoreEvent>> {
+        self.refuse_progress_profile()?;
         event_entries_for_current_product(self.journal.as_ref())?
             .iter()
             .map(Self::decode_validated_entry)
@@ -474,6 +557,7 @@ impl EventStore {
     /// one physical read. The raw entry bytes are consumed while building the
     /// decoded population, so no second decoded history is created here.
     pub(crate) fn list_events_with_witnesses(&self) -> Result<Vec<ValidatedJournalEntry>> {
+        self.refuse_progress_profile()?;
         let events = event_entries_for_current_product(self.journal.as_ref())?
             .into_iter()
             .map(|entry| {
@@ -495,6 +579,7 @@ impl EventStore {
     /// aborting the read. Any other failure — genuine corruption, IO, a hash or
     /// id mismatch — still propagates, so nothing unexpected is papered over.
     pub fn list_events_lenient(&self) -> Result<(Vec<ShoreEvent>, Vec<SkippedEvent>)> {
+        self.refuse_progress_profile()?;
         let mut events = Vec::new();
         let mut skipped = Vec::new();
         for entry in event_entries_for_current_product(self.journal.as_ref())? {
@@ -702,6 +787,26 @@ mod tests {
     fn counting_scope(byte: char) -> LongitudinalCountingScopeV1 {
         LongitudinalCountingScopeV1::new(std::iter::repeat_n(byte, 64).collect::<String>())
             .expect("valid counting scope")
+    }
+
+    #[test]
+    fn progress_fence_refuses_retained_event_store_without_selector() {
+        let root = tempfile::tempdir().unwrap();
+        let store = EventStore::open(root.path());
+        std::fs::create_dir(root.path().join("append-progress")).unwrap();
+        let error = match store.begin_current_product_batch() {
+            Ok(_) => panic!("partial enrollment reached legacy writer"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("progress_reader_unavailable"));
+        assert!(
+            store
+                .list_events()
+                .unwrap_err()
+                .to_string()
+                .contains("progress_reader_unavailable")
+        );
+        assert!(!root.path().join("events").exists());
     }
 
     #[test]
@@ -926,7 +1031,8 @@ mod tests {
         assert_eq!(events.len(), 2);
         let snapshot = scope.snapshot();
         assert_eq!(snapshot.counters.directory_entries_walked, 2);
-        assert_eq!(snapshot.counters.carrier_opens, 2);
+        // Count the absent profile probe in addition to the two event reads.
+        assert_eq!(snapshot.counters.carrier_opens, 3);
         assert_eq!(snapshot.counters.carrier_bytes_read, expected_bytes);
         assert_eq!(snapshot.counters.event_decodes, 2);
         assert_eq!(snapshot.counters.event_validations, 2);
@@ -988,7 +1094,8 @@ mod tests {
         assert_eq!(outcomes, vec![EventWriteOutcome::Created; 3]);
         let snapshot = scope.snapshot();
         assert_eq!(snapshot.counters.directory_entries_walked, 0);
-        assert_eq!(snapshot.counters.carrier_opens, 2);
+        // Count the profile probe in addition to the two capability reads.
+        assert_eq!(snapshot.counters.carrier_opens, 3);
         assert_eq!(snapshot.counters.change_capability_carriers_opened, 2);
         assert_eq!(snapshot.lock_facts.len(), 1);
         assert_eq!(

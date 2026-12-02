@@ -1635,6 +1635,7 @@
 		diagnostics,
 		requestLifecycleFailures,
 		requestHealth,
+		primaryBaseUrl,
 	}) {
 		diagnostics.expect(
 			requestLifecycleFailures.length === 0 &&
@@ -1662,6 +1663,15 @@
 				},
 			},
 		);
+		return {
+			requestLifecycleFailureCount: requestLifecycleFailures.length,
+			unexpectedRequestFailureCount: requestHealth.unexpectedRequestFailures.length,
+			admissibleProfileSupersessionCount: requestHealth.admissibleProfileSupersessionFailures.length,
+			profileSupersessionAdmissionWithinBound: requestHealth.profileSupersessionAdmissionWithinBound,
+			// Failure-only observation input, never a new admission or successful proof field.
+			unexpectedRequestFailure: requestHealth.unexpectedRequestFailureEvidence[0] ?? null,
+			primaryBaseUrl,
+		};
 	}
 
 	function createRequestHealthSnapshot({
@@ -1714,6 +1724,133 @@
 			profileSupersessionAdmissionWithinBound,
 			unexpectedRequestFailures,
 			unexpectedRequestFailureEvidence,
+		};
+	}
+
+	// Failure-only, closed observations: never serialize caller objects or identities.
+	function d78ReloadFailureObservation(reloadOpen, health) {
+		const unreadable = Symbol();
+		const own = (object, key) => {
+			if (object === null || object === undefined) return undefined;
+			const descriptor = Object.getOwnPropertyDescriptor(Object(object), key);
+			return descriptor && !Object.hasOwn(descriptor, "value")
+				? unreadable : descriptor?.value;
+		};
+		const kind = (value) => value === unreadable ? "unreadable"
+			: value === undefined ? "missing" : value === null ? "null"
+			: Array.isArray(value) ? "array" : typeof value;
+		const state = (value, allowed) => allowed.includes(value) ? value
+			: typeof value === "string" ? "other" : kind(value);
+		const scalar = (value) => typeof value === "boolean" ? value
+			: typeof value === "number" ? (Number.isFinite(value) ? value : "nonfinite") : kind(value);
+		const action = own(reloadOpen, "routeVisitAction");
+		const frames = own(action, "frameEntries");
+		const certification = own(reloadOpen, "routeVisitCertification");
+		const certificationFlags = {};
+		for (const key of ["passed", "sameVisit", "pendingState", "changesHash",
+			"semanticMatchesIntended", "pageMatchesSemantic", "exactReadingReady", "routeObserved"]) {
+			certificationFlags[key] = state(own(certification, key), [true, false]);
+		}
+		const lifecycle = own(health, "requestLifecycleFailureCount");
+		const unexpected = own(health, "unexpectedRequestFailureCount");
+		const admissible = own(health, "admissibleProfileSupersessionCount");
+		const withinBound = own(health, "profileSupersessionAdmissionWithinBound");
+		const failure = own(health, "unexpectedRequestFailure");
+		const hasSample = Number.isSafeInteger(unexpected) && unexpected > 0 &&
+			failure !== null && typeof failure === "object" && !Array.isArray(failure);
+		const unexpectedRequest = {
+			sampleCount: hasSample ? 1 : 0,
+			omittedCount: Number.isSafeInteger(unexpected) && unexpected >= 0
+				? unexpected - (hasSample ? 1 : 0) : "unavailable",
+		};
+		if (hasSample) {
+			const attribution = own(failure, "attribution");
+			const client = own(failure, "clientSupersession");
+			const field = (object, key, allowed) => state(own(object, key), allowed);
+			const same = (object, left, right, type) => {
+				const a = own(object, left), b = own(object, right);
+				const valid = (value) => type === "number"
+					? Number.isSafeInteger(value) && value >= 0
+					: typeof value === "string" && value.length > 0;
+				return valid(a) && valid(b) ? a === b : "unavailable";
+			};
+			Object.assign(unexpectedRequest, {
+				method: field(failure, "method", ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
+				resourceType: field(failure, "resourceType", ["fetch", "xhr", "document", "script", "stylesheet", "image", "font", "other"]),
+				endpoint: clientSupersessionEndpoint(own(failure, "url"), own(health, "primaryBaseUrl")) ?? "other",
+				error: field(failure, "error", ["net::ERR_ABORTED", "net::ERR_FAILED", "net::ERR_CONNECTION_REFUSED", "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_CLOSED", "net::ERR_TIMED_OUT"]),
+				lifecyclePhase: field(attribution, "lifecyclePhase", ["preamble", "active"]),
+				requestState: field(attribution, "requestState", ["unobserved", "outstanding", "terminal", "retired", "retired-terminal"]),
+				clientRecordStatus: field(attribution, "clientRecordStatus", ["present", "headers-unavailable", "token-missing", "token-invalid", "lifecycle-inactive", "request-missing"]),
+				originCategory: field(attribution, "originCategory", ["primary-origin", "other-origin", "unknown"]),
+				initiator: field(attribution, "initiator", ["main-frame", "subframe", "unavailable"]),
+				retired: field(attribution, "retired", [true, false]),
+				sameDocument: same(attribution, "documentGeneration", "terminalDocumentGeneration", "number"),
+				sameVisit: same(attribution, "routeVisitId", "terminalRouteVisitId", "number"),
+				lookupStatus: field(client, "lookupStatus", ["complete", "unavailable"]),
+				signalBearing: field(client, "signalBearing", [true, false]),
+				reason: field(client, "reason", ["superseded"]),
+				abortCaller: field(client, "abortCaller", ["route-generation"]),
+				sourceEvent: field(client, "sourceRouteEventKind", ["hashchange", "replace-state"]),
+				abortEvent: field(client, "abortRouteEventKind", ["hashchange", "replace-state"]),
+				sourceEventLive: field(client, "sourceRouteEventLive", [true, false]),
+				dispatchOpen: field(client, "dispatchOpen", [true, false]),
+				fetchAtAbort: field(client, "fetchTerminalAtAbort", ["pending", "response", "fetch-reject", "fetch-reject-after-signal"]),
+				bodyAtAbort: field(client, "bodyTerminalAtAbort", ["pending", "resolved:json", "rejected:json", "resolved:text", "rejected:text"]),
+				fetchTerminal: field(client, "fetchTerminal", ["pending", "response", "fetch-reject", "fetch-reject-after-signal"]),
+				bodyTerminal: field(client, "bodyTerminal", ["pending", "resolved:json", "rejected:json", "resolved:text", "rejected:text"]),
+				sourceMatchesObserved: same(client, "sourceHash", "observedSourceHash", "string"),
+				abortMatchesTerminal: same(client, "abortHash", "terminalHash", "string"),
+				sourceMatchesAbort: same(client, "sourceHash", "abortHash", "string"),
+			});
+		}
+		const result = own(action, "resultKind");
+		const frameArray = Array.isArray(frames);
+		return {
+			schema: "pointbreak.browser-d78-reload-failure.v1",
+			checks: {
+				navigationReload: own(reloadOpen, "navigationKind") === "reload",
+				actionSchema: own(action, "schema") === "pointbreak.browser-route-action-diagnostic",
+				actionVersion: own(action, "version") === 1,
+				actionClassIneligible: own(action, "actionClass") === "ineligible",
+				eligibilityIneligible: own(action, "eligibility") === "ineligible",
+				phaseSettled: own(action, "phase") === "settled",
+				resultAllowed: result === "same-document-null" || result === "document-response",
+				current: own(action, "current") === true,
+				capturedMainFrame: own(action, "capturedMainFrame") === true,
+				sourceMatchesTarget: own(action, "sourceHash") === own(action, "intendedHash"),
+				frameArray,
+				frameNonempty: frameArray && frames.length > 0,
+				framesReload: frameArray && frames.every((entry) => own(entry, "navigationKind") === "reload"),
+				certificationPassed: Object.values(certificationFlags).every((value) => value === true),
+				lifecycleZero: lifecycle === 0,
+				unexpectedZero: unexpected === 0,
+				admissibleZero: admissible === 0,
+				admissionWithinBound: withinBound === true,
+			},
+			states: {
+				reload: kind(reloadOpen), action: kind(action), frames: kind(frames),
+				certification: kind(certification), health: kind(health),
+				navigation: state(own(reloadOpen, "navigationKind"), ["reload", "goto"]),
+				schema: state(own(action, "schema"), ["pointbreak.browser-route-action-diagnostic"]),
+				version: state(own(action, "version"), [1]),
+				actionClass: state(own(action, "actionClass"), ["ineligible", "exact-detail-changes-goto"]),
+				eligibility: state(own(action, "eligibility"), ["ineligible", "eligible"]),
+				phase: state(own(action, "phase"), ["settled", "invoked", "armed"]),
+				result: state(result, ["same-document-null", "document-response"]),
+				current: state(own(action, "current"), [true, false]),
+				capturedMainFrame: state(own(action, "capturedMainFrame"), [true, false]),
+				sourceType: kind(own(action, "sourceHash")), targetType: kind(own(action, "intendedHash")),
+				frameKindMissing: frameArray && frames.some((entry) => own(entry, "navigationKind") === undefined),
+				frameKindWrongType: frameArray && frames.some((entry) => typeof own(entry, "navigationKind") !== "string"),
+				frameKindOther: frameArray && frames.some((entry) => typeof own(entry, "navigationKind") === "string" && own(entry, "navigationKind") !== "reload"),
+			},
+			certification: certificationFlags,
+			unexpectedRequest,
+			health: {
+				requestLifecycleFailureCount: scalar(lifecycle), unexpectedRequestFailureCount: scalar(unexpected),
+				admissibleProfileSupersessionCount: scalar(admissible), profileSupersessionAdmissionWithinBound: scalar(withinBound),
+			},
 		};
 	}
 
@@ -1828,30 +1965,49 @@
 		}
 
 		const reloadAction = reloadOpen?.routeVisitAction;
-		if (
-			reloadOpen?.navigationKind !== "reload" ||
-			reloadAction?.schema !== "pointbreak.browser-route-action-diagnostic" ||
-			reloadAction.version !== 1 ||
-			reloadAction.actionClass !== "ineligible" ||
-			reloadAction.eligibility !== "ineligible" ||
-			reloadAction.phase !== "settled" ||
-			(reloadAction.resultKind !== "same-document-null" &&
-				reloadAction.resultKind !== "document-response") ||
-			reloadAction.current !== true ||
-			reloadAction.capturedMainFrame !== true ||
-			reloadAction.sourceHash !== reloadAction.intendedHash ||
-			!Array.isArray(reloadAction.frameEntries) ||
-			reloadAction.frameEntries.length === 0 ||
-			!reloadAction.frameEntries.every(
-				(entry) => entry.navigationKind === "reload",
-			) ||
-			!certificationPassed(reloadOpen.routeVisitCertification) ||
-			health?.requestLifecycleFailureCount !== 0 ||
-			health.unexpectedRequestFailureCount !== 0 ||
-			health.admissibleProfileSupersessionCount !== 0 ||
-			health.profileSupersessionAdmissionWithinBound !== true
-		) {
-			fail("reload or health");
+		try {
+			if (
+				reloadOpen?.navigationKind !== "reload" ||
+				reloadAction?.schema !== "pointbreak.browser-route-action-diagnostic" ||
+				reloadAction.version !== 1 ||
+				reloadAction.actionClass !== "ineligible" ||
+				reloadAction.eligibility !== "ineligible" ||
+				reloadAction.phase !== "settled" ||
+				(reloadAction.resultKind !== "same-document-null" &&
+					reloadAction.resultKind !== "document-response") ||
+				reloadAction.current !== true ||
+				reloadAction.capturedMainFrame !== true ||
+				reloadAction.sourceHash !== reloadAction.intendedHash ||
+				!Array.isArray(reloadAction.frameEntries) ||
+				reloadAction.frameEntries.length === 0 ||
+				!reloadAction.frameEntries.every(
+					(entry) => entry.navigationKind === "reload",
+				) ||
+				!certificationPassed(reloadOpen.routeVisitCertification) ||
+				health?.requestLifecycleFailureCount !== 0 ||
+				health.unexpectedRequestFailureCount !== 0 ||
+				health.admissibleProfileSupersessionCount !== 0 ||
+				health.profileSupersessionAdmissionWithinBound !== true
+			) {
+				fail("reload or health");
+			}
+		} catch (error) {
+			let observation = '{"schema":"pointbreak.browser-d78-reload-failure.v1","status":"unavailable"}';
+			try {
+				const encoded = JSON.stringify(d78ReloadFailureObservation(reloadOpen, health));
+				if (encoded.length + "POINTBREAK_D78_FAILURE=".length + 1 <= 4096) observation = encoded;
+			} catch { /* Observation failure must preserve the original rejection. */ }
+			// The pinned runner retains String(error), not the VM's console output.
+			try {
+				const message = Object.getOwnPropertyDescriptor(error, "message");
+				if (message && Object.hasOwn(message, "value") && message.writable && typeof message.value === "string") {
+					Object.defineProperty(error, "message", {
+						...message, value: `${message.value}\nPOINTBREAK_D78_FAILURE=${observation}`,
+					});
+				}
+			} catch { /* Preserve the same rejection if its message cannot carry observations. */ }
+			try { console.error(`POINTBREAK_D78_FAILURE=${observation}`); } catch { /* Keep failing. */ }
+			throw error;
 		}
 
 		return {
@@ -2159,20 +2315,12 @@
 	let lastFocusedRequestHealth = null;
 	const recordCurrentFocusedRequestHealth = () => {
 		const requestHealth = requestHealthSnapshot();
-		recordFocusedRequestHealth({
+		lastFocusedRequestHealth = recordFocusedRequestHealth({
 			diagnostics,
 			requestLifecycleFailures,
 			requestHealth,
+			primaryBaseUrl: config.server.baseUrl,
 		});
-		lastFocusedRequestHealth = {
-			requestLifecycleFailureCount: requestLifecycleFailures.length,
-			unexpectedRequestFailureCount:
-				requestHealth.unexpectedRequestFailures.length,
-			admissibleProfileSupersessionCount:
-				requestHealth.admissibleProfileSupersessionFailures.length,
-			profileSupersessionAdmissionWithinBound:
-				requestHealth.profileSupersessionAdmissionWithinBound,
-		};
 		return lastFocusedRequestHealth;
 	};
 	await page.addInitScript({ content: clientAbortInitScript({ primaryBaseUrl: config.server.baseUrl }) });
