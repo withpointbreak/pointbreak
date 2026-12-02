@@ -2,7 +2,9 @@
 //! No handle here survives into a native SQL scope.
 use std::fs::File;
 use std::io::Write as _;
+#[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::MetadataExt as _;
 
 use super::*;
@@ -15,12 +17,17 @@ use crate::session::store::authority_lock::file_identity;
 fn fail(error: impl std::fmt::Display) -> ShoreError {
     ShoreError::Message(format!("owned rebuild namespace: {error}"))
 }
+#[cfg(windows)]
+use super::super::native::ntfs_recovery::{open_at, rename_at, write_at};
+
+#[cfg(target_os = "macos")]
 fn leaf(name: &str) -> Result<std::ffi::CString> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err(fail("invalid leaf"));
     }
     std::ffi::CString::new(name).map_err(fail)
 }
+#[cfg(target_os = "macos")]
 fn open_at(parent: &File, name: &str, directory: bool, create: bool) -> Result<File> {
     super::super::audit::visit()?;
     let name = leaf(name)?;
@@ -66,6 +73,7 @@ fn validate_at(parent: &File, name: &str, file: &File, directory: bool) -> Resul
     }
     Ok(())
 }
+#[cfg(target_os = "macos")]
 fn write_at(parent: &File, name: &str, bytes: &[u8]) -> Result<()> {
     super::super::audit::check()?;
     let raw_name = leaf(name)?;
@@ -87,6 +95,7 @@ fn write_at(parent: &File, name: &str, bytes: &[u8]) -> Result<()> {
     file.sync_all().map_err(fail)?;
     validate_at(parent, name, &file, false)
 }
+#[cfg(target_os = "macos")]
 fn rename_at(from: &File, old: &str, to: &File, new: &str) -> Result<()> {
     super::super::audit::check()?;
     let old = leaf(old)?;
@@ -107,6 +116,12 @@ fn rename_at(from: &File, old: &str, to: &File, new: &str) -> Result<()> {
     }
     from.sync_all().map_err(fail)?;
     to.sync_all().map_err(fail)
+}
+fn sync_directory(file: &File) -> Result<()> {
+    #[cfg(windows)]
+    return native::ntfs_recovery::sync_directory(file);
+    #[cfg(target_os = "macos")]
+    file.sync_all().map_err(fail)
 }
 struct Directories<'a> {
     root: &'a File,
@@ -155,7 +170,7 @@ impl<'a> Directories<'a> {
             &self.derived,
             self.root,
         ] {
-            file.sync_all().map_err(fail)?;
+            sync_directory(file)?;
         }
         self.validate()
     }
@@ -209,7 +224,7 @@ impl ReadContext {
         let file = open_at(root, name, false, true)?;
         validate_at(root, name, &file, false)?;
         file.sync_all().map_err(fail)?;
-        root.sync_all().map_err(fail)?;
+        sync_directory(root)?;
         native::root_snapshot(&self.root)?;
         Ok(())
     }

@@ -183,14 +183,14 @@ impl JournalAdmission {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) struct RebuildEvent {
     pub(in crate::session) event: ShoreEvent,
     pub(in crate::session) validation_witness: String,
     pub(in crate::session) carrier_bytes: u64,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) struct CompletedRebuildInputs {
     pub(in crate::session) fence: crate::session::append_progress::ProgressReadFence,
     pub(in crate::session) events: Vec<RebuildEvent>,
@@ -199,7 +199,7 @@ pub(in crate::session) struct CompletedRebuildInputs {
 
 /// The explicit rebuild's O(H) read uses profile7 and never settles an obligation.
 /// Native authority is read independently, then matched to the complete prefix.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn completed_rebuild_inputs(
     context: &crate::session::append_progress::ReadContext,
     layout: &crate::session::derived_access::generation::GenerationLayout,

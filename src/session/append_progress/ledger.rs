@@ -1,7 +1,7 @@
 //! Private owned enrollment and append ledger; public routing remains disabled.
 
 pub(super) mod c4;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod projection;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_void};
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use libsqlite3_sys as ffi;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) use projection::{
     ProjectionRequestWitnesses, with_projection_phase, with_published_projection,
     with_staging_projection,

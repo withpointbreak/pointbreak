@@ -15,7 +15,7 @@ const REQUEST_LIMIT: usize = 64 * 1024;
 const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
 const QUEUED: usize = 8;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct EnrollmentSelection {
@@ -24,11 +24,11 @@ pub(super) struct EnrollmentSelection {
     #[serde(default)]
     limits: pointbreak::session::AuditLimits,
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EnrollmentSelection {}
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PrivateBootstrap {
@@ -40,7 +40,7 @@ struct PrivateBootstrap {
     #[serde(default)]
     api_only: bool,
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) fn shell_main(arguments: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         if !arguments.is_empty() {
@@ -75,7 +75,7 @@ pub(crate) fn shell_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn shell_main(_: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     eprintln!("owned_process_required; enrolled Inspector is unavailable on this platform");
     std::process::ExitCode::from(2)
@@ -689,7 +689,7 @@ fn fail(state: &Mutex<Detached>, epoch: u64, detail: String) {
 }
 
 pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::ExitCode {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn terminal(_: pointbreak::session::OwnedProcessFailure) -> ! {
         // SAFETY: this private entry owns the entire process before CLI setup.
         unsafe { libc::_exit(90) }
@@ -715,20 +715,20 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                 "enrolled Inspector requires the experimental-enrolled-progress feature".into(),
             );
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         if selection.is_some() {
             return Err("enrolled Inspector unavailable on this platform".into());
         }
         // SAFETY: main dispatches here before tracing, services or threads. The
         // token remains on this sole data thread until process exit.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let owner = unsafe { pointbreak::session::enter_owned_data_command(terminal) }?;
         let state = if selection.is_none() {
             Some(Arc::new(InspectState::new(repo.clone())?))
         } else {
             None
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let signer = super::page_token::PageTokenSigner::generate()?;
         let cancellation = Arc::new(Mutex::new(None::<(u64, Arc<AtomicBool>)>));
         let control_cancellation = cancellation.clone();
@@ -800,7 +800,7 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
             let response = if cancelled.load(Ordering::Acquire) {
                 unavailable("operation cancelled before dispatch")
             } else {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 {
                     if let Some(selection) = &selection {
                         super::server::counted_data_response(&request, |method, path, query| {
@@ -826,7 +826,7 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                         response
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", windows)))]
                 {
                     let response = super::server::data_response(
                         state.as_ref().expect("legacy state"),
@@ -873,7 +873,7 @@ fn enrolled_status(availability: &str, generation: Option<&str>) -> serde_json::
     }
     doc
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(
     clippy::too_many_arguments,
     reason = "private owner, selection and HTTP request are separate inputs"

@@ -38,7 +38,7 @@ fn main() -> ExitCode {
     cli::run_main()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn private_data_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     use std::io::Read as _;
 
@@ -87,7 +87,7 @@ fn private_data_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
         }
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn private_data_command(_: Vec<std::ffi::OsString>) -> ExitCode {
     eprintln!("owned_process_required; native data entry unsupported on this platform");
     ExitCode::from(2)

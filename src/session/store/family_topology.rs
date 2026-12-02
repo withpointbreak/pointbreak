@@ -230,8 +230,10 @@ fn ensure_supported_filesystem(file: &File) -> Result<()> {
 
 #[cfg(windows)]
 fn ensure_supported_filesystem(file: &File) -> Result<()> {
-    if !crate::session::append_progress::consumer::selected() {
-        return Err(ShoreError::Message("clone binding physical filesystem policy is not qualified on this platform outside the owned repository writer".into()));
+    if !crate::session::append_progress::consumer::selected()
+        && !crate::session::append_progress::data_selected()
+    {
+        return Err(ShoreError::Message("clone binding physical filesystem policy is not qualified on this platform outside an owned repository command".into()));
     }
     ntfs::require_fixed_ntfs(file)
 }

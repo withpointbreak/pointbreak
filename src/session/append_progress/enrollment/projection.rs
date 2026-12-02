@@ -178,6 +178,7 @@ impl<'a> RetainedEvidence<'a> {
         authority: &'a StoreAuthorityLock,
         rebuild: &'a RebuildLease,
     ) -> Result<Self> {
+        #[cfg(target_os = "macos")]
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
         use super::super::native::namespace::{Role, observe_private_worker};
@@ -237,43 +238,57 @@ impl<'a> RetainedEvidence<'a> {
         {
             return Err(refuse("staging parent changed before creation"));
         }
-        let name = std::ffi::CString::new(id).map_err(refuse)?;
-        // SAFETY: retained parent and closed single-component name. EEXIST is
-        // refusal: neither incomplete nor published generations can be resumed.
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-            return Err(io(std::io::Error::last_os_error()));
-        }
-        let directory_fd = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
+        #[cfg(windows)]
+        let directory = native::ntfs_recovery::create_at(parent, id, true)?;
+        #[cfg(target_os = "macos")]
+        let directory = {
+            let name = std::ffi::CString::new(id).map_err(refuse)?;
+            // SAFETY: retained parent and closed single-component name. EEXIST is
+            // refusal: neither incomplete nor published generations can be resumed.
+            if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+                return Err(io(std::io::Error::last_os_error()));
+            }
+            let directory_fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if directory_fd < 0 {
+                return Err(io(std::io::Error::last_os_error()));
+            }
+            // SAFETY: openat just returned one newly owned descriptor, before SQL.
+            unsafe { fs::File::from_raw_fd(directory_fd) }
         };
-        if directory_fd < 0 {
-            return Err(io(std::io::Error::last_os_error()));
-        }
-        // SAFETY: openat just returned one newly owned descriptor, before SQL.
-        let directory = unsafe { fs::File::from_raw_fd(directory_fd) };
         let directory_identity = file_identity(&directory)?;
         let named = unsafe { observe_private_worker(parent, id.as_ref(), Role::Generation) }?;
         if named.map(|v| v.identity) != Some(directory_identity) {
             return Err(refuse("fresh generation namespace changed"));
         }
-        let main_fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                c"cursor.sqlite3".as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
+        #[cfg(windows)]
+        let main = native::ntfs_recovery::create_at(&directory, "cursor.sqlite3", false)?;
+        #[cfg(target_os = "macos")]
+        let main = {
+            let main_fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    c"cursor.sqlite3".as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if main_fd < 0 {
+                return Err(io(std::io::Error::last_os_error()));
+            }
+            // SAFETY: this exclusively created descriptor is owned only here; it is
+            // explicitly closed before native SQLite can acquire Q.
+            unsafe { fs::File::from_raw_fd(main_fd) }
         };
-        if main_fd < 0 {
-            return Err(io(std::io::Error::last_os_error()));
-        }
-        // SAFETY: this exclusively created descriptor is owned only here; it is
-        // explicitly closed before native SQLite can acquire Q.
-        let main = unsafe { fs::File::from_raw_fd(main_fd) };
         let main_identity = file_identity(&main)?;
         let named = unsafe {
             observe_private_worker(&directory, "cursor.sqlite3".as_ref(), Role::ProjectionMain)
@@ -283,6 +298,9 @@ impl<'a> RetainedEvidence<'a> {
         }
         main.sync_all().map_err(io)?;
         directory.sync_all().map_err(io)?;
+        #[cfg(windows)]
+        native::ntfs_recovery::sync_directory(parent)?;
+        #[cfg(target_os = "macos")]
         parent.sync_all().map_err(io)?;
         drop(main);
         drop(directory);

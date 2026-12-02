@@ -635,7 +635,7 @@ impl QualificationLocalJournal {
 /// `content_ref` under the store dir.
 #[derive(Debug)]
 pub(crate) struct LocalContentStore {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     root: PathBuf,
     storage: LocalStorage,
 }
@@ -643,7 +643,7 @@ pub(crate) struct LocalContentStore {
 impl LocalContentStore {
     pub(crate) fn new(store_dir: impl AsRef<Path>) -> Self {
         Self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             root: store_dir.as_ref().to_path_buf(),
             storage: LocalStorage::new(store_dir),
         }
@@ -657,7 +657,7 @@ impl ContentStore for LocalContentStore {
     }
 
     fn get(&self, content_ref: &str) -> Result<Vec<u8>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(result) =
             crate::session::append_progress::owned_content_read(&self.root, content_ref)
         {
@@ -668,7 +668,7 @@ impl ContentStore for LocalContentStore {
     }
 
     fn get_if_exists(&self, content_ref: &str) -> Result<Option<Vec<u8>>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(result) =
             crate::session::append_progress::owned_content_read(&self.root, content_ref)
         {

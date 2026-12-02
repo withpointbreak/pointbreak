@@ -17,7 +17,7 @@ use crate::session::store::authority_lock::{PhysicalFileIdentity, StoreAuthority
 use crate::session::store::backend::{Journal, LocalJournal};
 use crate::session::store::capabilities::{self, SupportedReaderProfileV1};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod projection;
 
 fn refuse(detail: impl std::fmt::Display) -> ShoreError {
@@ -212,7 +212,7 @@ struct EvidenceObservation {
     #[cfg(target_os = "macos")]
     mode: u32,
     #[cfg(windows)]
-    descriptor: native::private_acl::Descriptor,
+    descriptor: Option<native::private_acl::Descriptor>,
 }
 fn observe_evidence(
     file: &fs::File,
@@ -241,7 +241,15 @@ fn observe_evidence(
         } else {
             Kind::File
         };
-        native::windows_acl::borrowed_private_descriptor(file.as_handle(), path, kind)?
+        if role == EvidenceRole::CloneDirectory {
+            // System-owned volume ancestors bind by physical identity. The store
+            // root and all private members still require their closed DACL.
+            (native::borrowed_metadata(file.as_handle())?, None)
+        } else {
+            let (meta, acl) =
+                native::windows_acl::borrowed_private_descriptor(file.as_handle(), path, kind)?;
+            (meta, Some(acl))
+        }
     };
     #[cfg(any(target_os = "macos", windows))]
     {
@@ -528,7 +536,7 @@ impl<'a> RetainedEvidence<'a> {
     }
 
     /// Capture N without acquiring, creating or borrowing a writer authority.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(super) fn capture_read(context: &'a super::read::ReadContext) -> Result<Self> {
         let mut evidence = Self::capture(
             &context.root,
@@ -1025,6 +1033,11 @@ impl<'a> RetainedEvidence<'a> {
             )
         }) {
             if let Some(file) = member.file() {
+                #[cfg(windows)]
+                if self.projection_target() {
+                    native::ntfs_recovery::sync_directory(file)?;
+                    continue;
+                }
                 file.sync_all().map_err(io)?;
             }
         }

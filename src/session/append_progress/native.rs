@@ -7,6 +7,8 @@ use crate::error::{Result, ShoreError};
 
 #[cfg(any(target_os = "macos", windows))]
 pub(super) mod namespace;
+#[cfg(windows)]
+pub(super) mod ntfs_recovery;
 
 #[derive(Debug)]
 pub(super) struct NativeRootHandle {
@@ -113,8 +115,11 @@ fn capture_physical_root(root: &Path, durability: bool) -> Result<NativeRootHand
     #[cfg(windows)]
     {
         if !durability {
+            if super::owner::data_selected() {
+                return repository_root(root);
+            }
             return Err(unsupported(
-                "ordinary read adapter is not qualified on Windows",
+                "ordinary read adapter requires an owned data command",
             ));
         }
         ntfs_candidate_root(root)

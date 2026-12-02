@@ -139,6 +139,9 @@ debug = "line-tables-only"
 [patch.crates-io]
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security"] }
+
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 libsqlite3-sys = { version = "=0.38.1", features = ["bundled", "pointbreak-private-abi"] }
 

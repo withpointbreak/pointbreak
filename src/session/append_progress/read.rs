@@ -3,14 +3,14 @@ use std::path::PathBuf;
 
 use super::enrollment::{EvidenceRole, RetainedEvidence};
 use super::native;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use super::{ledger, owner};
 use crate::canonical_hash::sha256_json_hex;
 use crate::error::{Result, ShoreError};
 use crate::session::store::authority_lock::PhysicalFileIdentity;
 use crate::session::store::backend::JournalChangeStamp;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod rebuild;
 
 /// Each field comes from retained N and one completed native SQL snapshot.
@@ -72,27 +72,27 @@ impl ProgressReadFence {
             completed_state_sha256,
         })
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn selection_sha256(&self) -> &str {
         &self.selection_sha256
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn baseline_sha256(&self) -> &str {
         &self.baseline_sha256
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn capability_pair_sha256(&self) -> &str {
         &self.capability_pair_sha256
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn progress_epoch(&self) -> &str {
         &self.progress_epoch
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn head(&self) -> u64 {
         self.head
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn prefix_sha256(&self) -> &str {
         &self.prefix_sha256
     }
@@ -101,7 +101,7 @@ impl ProgressReadFence {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn observe(context: &ReadContext) -> Result<ProgressReadFence> {
     owner::require_quiescent()?;
     ledger::c4::observe_completed(RetainedEvidence::capture_read(context)?)
@@ -109,7 +109,7 @@ pub(super) fn observe(context: &ReadContext) -> Result<ProgressReadFence> {
 
 /// Actual clone admission and physical roots live across pre/query/post scopes.
 /// This context is never constructed by a stock/shared-host service.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) struct ReadContext {
     pub(super) root: native::NativeRootHandle,
     pub(super) repository_root: native::NativeRootHandle,
@@ -120,7 +120,7 @@ pub(in crate::session) struct ReadContext {
     store: PathBuf,
     profile: crate::session::derived_access::product_contract::DerivedAccessProfile,
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 impl ReadContext {
     pub(in crate::session) fn begin(
         repo: &std::path::Path,
@@ -130,7 +130,10 @@ impl ReadContext {
         owner::require_quiescent()?;
         super::enrollment::validate_request(request, true, "review_change_revision_progress_v1")?;
         let common = crate::paths::CommonDirPaths::resolve(repo)?;
+        #[cfg(target_os = "macos")]
         let repository = crate::paths::RepositoryPaths::resolve(repo)?;
+        #[cfg(windows)]
+        let repository_root = native::repository_root(repo)?;
         let clone =
             crate::session::store::family_topology::CloneBindingGuard::try_acquire_existing(
                 common.common_dir(),
@@ -148,7 +151,24 @@ impl ReadContext {
                 "private data entry requires a disposable clone-local store".into(),
             ));
         }
+        #[cfg(target_os = "macos")]
         let repository_root = native::read_root(repository.worktree_root())?;
+        #[cfg(windows)]
+        {
+            use crate::session::store::authority_lock::file_identity;
+            use crate::session::store::family_topology::ntfs;
+            let dot_git = ntfs::open(&repo.join(".git"), true, false, false)?;
+            let retained = clone
+                .retained_directories()
+                .last()
+                .ok_or_else(|| ShoreError::Message("missing Git common directory".into()))?
+                .1;
+            if file_identity(&dot_git)? != file_identity(retained)? {
+                return Err(ShoreError::Message(
+                    "current reads require a clone-local Git directory".into(),
+                ));
+            }
+        }
         let root = native::read_root(resolved.store_dir())?;
         let store = native::root_snapshot(&root)?.canonical;
         clone.validate(common.common_dir())?;
@@ -269,7 +289,10 @@ impl ReadContext {
             &self.clone,
             &self.common,
         )?;
-        if resolved.store_dir() != self.store || resolved.derived_access_profile() != self.profile {
+        if resolved.store_dir()
+            != crate::paths::CommonDirPaths::from_common_dir(&self.common).store_dir()
+            || resolved.derived_access_profile() != self.profile
+        {
             return Err(ShoreError::Message(
                 "owned data store resolution changed".into(),
             ));
@@ -292,7 +315,10 @@ impl ReadContext {
             &self.clone,
             &self.common,
         )?;
-        if resolved.store_dir() != self.store || resolved.derived_access_profile() != self.profile {
+        if resolved.store_dir()
+            != crate::paths::CommonDirPaths::from_common_dir(&self.common).store_dir()
+            || resolved.derived_access_profile() != self.profile
+        {
             return Err(ShoreError::Message(
                 "owned data store resolution changed".into(),
             ));

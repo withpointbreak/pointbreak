@@ -2088,7 +2088,7 @@ impl SqliteSemantic {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn validate_enrolled_checkpoint_on(
         connection: &Connection,
         head: TruthCursor,
@@ -2099,7 +2099,7 @@ impl SqliteSemantic {
 
     /// Called only inside the fresh enrolled staging owner's fixed population.
     /// No connection is opened here and neither row can be installed alone.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn seed_enrolled_reader_checkpoint_on(
         connection: &Connection,
         checkpoint: &ReaderProjectionCheckpointV1,
@@ -2213,7 +2213,7 @@ impl SqliteSemantic {
 
     /// Fresh full rebuild only. It never hydrates a carrier or opens a second
     /// connection while the native owner is live.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn populate_enrolled_on(
         connection: &Connection,
         head: TruthCursor,
@@ -2586,7 +2586,7 @@ impl SqliteSemantic {
 
     /// Rebuild verification uses bytes from the independent authority census.
     /// No file is opened here while the staging owner's Q roles are live.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn validate_enrolled_materialization_on(
         connection: &Connection,
         observed: TruthCursor,
@@ -3113,7 +3113,7 @@ impl SqliteSemantic {
         Ok(LocatorRead::Ready(grouped))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn proposal_carrier_locators_readonly_on(
         connection: &Connection,
         selected: &BTreeSet<RevisionRefV1>,

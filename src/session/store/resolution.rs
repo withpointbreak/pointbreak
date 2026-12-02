@@ -539,7 +539,7 @@ pub(in crate::session) fn resolve_owned_change_store(
     resolve_store_before_profile_admission(repo, profile)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn resolve_owned_data_store(
     repo: &Path,
     clone: &super::family_topology::CloneBindingGuard,
