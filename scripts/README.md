@@ -173,6 +173,14 @@ Invoke through `just test-append-progress-native <config.json>` after building a
 exact source and executable receipts. `append-progress-fixture-acl.ps1` is the Windows outer-root
 preparer and independent descriptor oracle; it never sets ACLs on product-created children.
 
+Run `python3 scripts/append-progress-native.selftest.py` for the offline selection contract.
+It executes the production PowerShell inventory-loading and selection statements as well as the
+membership refusal controls, without acquiring a native owner or creating fixtures. On Windows it
+uses the original Windows PowerShell executable by default; elsewhere it uses `pwsh` when present.
+`POINTBREAK_SELFTEST_POWERSHELL` may select an explicit executable for this selftest only.
+The inventory is a top-level JSON array and uses direct assignment: wrapping `ReadJson` in `@(...)`
+nests that array under Windows PowerShell 5.1. The other JSON inputs are top-level objects.
+
 The reviewed `append-progress-gate-v1` configuration supplies `host`, absolute `source`, fresh
 `evidence`, `nextest`, `cargo_metadata`, `binaries_metadata`, `nextest_config`, `junit`,
 `source_manifest`, `fixture_manifest`, `environment`, and a `pins` map of absolute paths to SHA256.

@@ -29,7 +29,8 @@ function Context {
 Context
 $cfg=ReadJson $Config
 Require ($cfg.schema -ceq 'append-progress-gate-v1' -and $cfg.host -ceq 'windows') 'gate schema/host'
-$cases=@(ReadJson ($cfg.source+'\scripts\append-progress-cases.json'))
+# Direct assignment preserves the top-level JSON array in Windows PowerShell 5.1.
+$cases=ReadJson ($cfg.source+'\scripts\append-progress-cases.json')
 $scope=CaseScope $cases 'windows'
 $selected=$scope.selected
 $manifest=ReadJson $cfg.fixture_manifest

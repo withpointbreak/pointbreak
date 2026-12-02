@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import unittest
 
 
@@ -16,43 +17,76 @@ PYTHON_SCOPE = runpy.run_path(str(HERE / 'append-progress-native.py'))['case_sco
 QUALIFICATION_IDS = {f'S{n:02}' for n in range(1, 28)} | {f'R{n:02}' for n in range(1, 29)}
 DIAGNOSTIC = 'session::append_progress::tests::enrollment_controls::enrollment_s18_root_rename_diagnostic'
 
-# Load only the actual pure selection functions from the PowerShell AST. The
-# Context function and gate body are never invoked by this offline check.
+# Load the actual pure helpers and, for the loading regression, the production
+# inventory/selection assignments. Context and the native gate never execute.
 POWERSHELL_SCOPE = r'''
 $ErrorActionPreference='Stop'
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($env:PB_NATIVE_RUNNER,[ref]$tokens,[ref]$errors)
 if($errors.Count -ne 0) { throw ($errors|Out-String) }
-foreach($name in @('Require','CaseScope')) {
+foreach($name in @('Require','ReadJson','CaseScope')) {
     $nodes=@($ast.EndBlock.Statements|Where-Object {$_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name})
     if($nodes.Count -ne 1) { throw ('missing unique function '+$name) }
     Invoke-Expression $nodes[0].Extent.Text
 }
 $request=($input|Out-String)|ConvertFrom-Json
-CaseScope $request.cases $request.host|ConvertTo-Json -Depth 8 -Compress
+if($request.loadInventory) {
+    $cfg=@{source=$env:PB_NATIVE_SOURCE}
+    foreach($name in @('cases','scope')) {
+        $nodes=@($ast.EndBlock.Statements|Where-Object {
+            $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $_.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            $_.Left.VariablePath.UserPath -ceq $name
+        })
+        if($nodes.Count -ne 1) { throw ('missing unique assignment '+$name) }
+        Invoke-Expression $nodes[0].Extent.Text
+    }
+} else {
+    $cases=$request.cases
+    $scope=CaseScope $cases $request.host
+}
+@{selected=$scope.selected;discovery=$scope.discovery;inventoryCount=$cases.Count}|ConvertTo-Json -Depth 8 -Compress
 '''
+
+
+def powershell_scope(request):
+    executable = os.environ.get('POINTBREAK_SELFTEST_POWERSHELL')
+    if executable is None and sys.platform == 'win32':
+        executable = str(Path(os.environ.get('SystemRoot', r'C:\Windows')) /
+                         'System32/WindowsPowerShell/v1.0/powershell.exe')
+    if executable is None:
+        executable = shutil.which('pwsh')
+    if executable is None:
+        raise unittest.SkipTest('pwsh unavailable; PowerShell selection not exercised')
+    result = subprocess.run(
+        [executable, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', POWERSHELL_SCOPE],
+        input=json.dumps(request), text=True, capture_output=True,
+        env={**os.environ, 'PB_NATIVE_RUNNER': str(HERE / 'append-progress-native.ps1'),
+             'PB_NATIVE_SOURCE': str(HERE.parent)},
+        timeout=15,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr)
+    return json.loads(result.stdout)
 
 
 def scope(implementation, cases, host):
     if implementation == 'python':
         selected, discovery = PYTHON_SCOPE(cases, host)
         return selected, dict(discovery)
-    executable = shutil.which('pwsh')
-    if executable is None:
-        raise unittest.SkipTest('pwsh unavailable; PowerShell selection not exercised')
-    result = subprocess.run(
-        [executable, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', POWERSHELL_SCOPE],
-        input=json.dumps({'cases': cases, 'host': host}), text=True, capture_output=True,
-        env={**os.environ, 'PB_NATIVE_RUNNER': str(HERE / 'append-progress-native.ps1')},
-        timeout=15,
-    )
-    if result.returncode:
-        raise RuntimeError(result.stderr)
-    value = json.loads(result.stdout)
+    value = powershell_scope({'cases': cases, 'host': host})
     return value['selected'], {c['name']: c['ignored'] for c in value['discovery']}
 
 
 class FiniteScope(unittest.TestCase):
+    def test_production_powershell_loads_inventory_before_selection(self):
+        value = powershell_scope({'loadInventory': True})
+        self.assertEqual(value['inventoryCount'], 56)
+        self.assertEqual(len(value['discovery']), 54)
+        self.assertEqual(len(value['selected']), 52)
+        self.assertEqual({c['id'] for c in value['selected']}, QUALIFICATION_IDS - {'S20', 'R02', 'R04'})
+        self.assertEqual(sum(c['windows'] for c in value['selected']), 174)
+
     def test_exact_qualification_membership_and_fixture_counts(self):
         self.assertEqual({c['id'] for c in CASES}, QUALIFICATION_IDS | {'S18-DIAGNOSTIC'})
         for implementation in ('python', 'powershell'):
