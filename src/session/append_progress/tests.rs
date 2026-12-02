@@ -3356,35 +3356,102 @@ mod ledger_controls {
         println!("L13 ordinary path accepted and NUL refused by pure preflight");
         #[cfg(windows)]
         for unit in [0xd800, 0xdc00] {
-            use std::os::windows::ffi::OsStringExt;
+            use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
             let outer = test_root();
             let path = outer
                 .path()
                 .join(std::ffi::OsString::from_wide(&[b'n' as u16, unit]));
             std::fs::create_dir(&path).unwrap();
-            let g = guard(&path);
-            let r = root(&path);
-            let inputs = ledger::fixture_inputs(ledger::root_witness(&r).unwrap());
-            assert!(InitialLedger::create(&r, &g, &inputs).is_err());
-            assert!(!path.join("append-progress").exists());
-            let db = db_path(&path);
-            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let _guard = guard(&path);
+            let canonical = path.canonicalize().unwrap();
+            assert_eq!(
+                canonical
+                    .file_name()
+                    .unwrap()
+                    .encode_wide()
+                    .collect::<Vec<_>>(),
+                [b'n' as u16, unit],
+                "the native fixture must preserve the isolated surrogate"
+            );
+            let names_at = |at: &Path| {
+                std::fs::read_dir(at)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let initial_names = names_at(&canonical);
+            let no_subtree = || {
+                assert_eq!(names_at(&canonical), initial_names);
+                assert_eq!(
+                    std::fs::symlink_metadata(path.join("append-progress"))
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            };
+            // Current native admission rejects this ancestor spelling before a
+            // ledger handle can exist. Do not manufacture an admitted root to
+            // claim InitialLedger create/reopen coverage for these inputs.
+            let native_refusal = || {
+                let error = native::ntfs_candidate_root(&path)
+                    .err()
+                    .expect("isolated surrogate must fail actual native admission");
+                assert_eq!(error.to_string(), "invalid generated namespace leaf");
+            };
+            no_subtree();
+            native_refusal();
+            no_subtree();
+            let db = db_path(&canonical);
             let mut names = vec![db.clone()];
             for suffix in ["-wal", "-shm"] {
                 let mut name = db.as_os_str().to_os_string();
                 name.push(suffix);
                 names.push(PathBuf::from(name));
             }
+            // Independently exercise the production pure codec on each exact
+            // native DB/WAL/SHM path, without admitting a root or opening SQLite.
+            let codec_refusal = || {
+                for name in &names {
+                    assert_eq!(
+                        ledger::fixture_sqlite_paths(name).unwrap_err().to_string(),
+                        "initial progress ledger refused: unsupported Windows SQLite path"
+                    );
+                }
+            };
+            codec_refusal();
+            no_subtree();
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
             for name in &names {
                 std::fs::write(name, b"sentinel must remain exact").unwrap();
             }
-            assert!(InitialLedger::reopen(&r, &g, &inputs).is_err());
+            let directories = [
+                canonical.clone(),
+                canonical.join("append-progress"),
+                canonical.join("append-progress/incarnations"),
+                db.parent().unwrap().to_owned(),
+            ];
+            let before_names: Vec<_> = directories.iter().map(|dir| names_at(dir)).collect();
+            native_refusal();
+            codec_refusal();
+            assert_eq!(
+                directories
+                    .iter()
+                    .map(|dir| names_at(dir))
+                    .collect::<Vec<_>>(),
+                before_names,
+                "rejected admission and codec calls must create no sibling paths"
+            );
             for name in &names {
                 assert_eq!(std::fs::read(name).unwrap(), b"sentinel must remain exact");
             }
-            assert_eq!(std::fs::read_dir(db.parent().unwrap()).unwrap().count(), 3);
+            let actual_names = names_at(db.parent().unwrap());
+            let expected_names = names
+                .iter()
+                .map(|name| name.file_name().unwrap().to_os_string())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(actual_names, expected_names);
             println!(
-                "L13 Windows surrogate {unit:x} refused before SQLite open; sentinels unchanged"
+                "L13 Windows surrogate {unit:x}: actual native admission refused; independent production DB/WAL/SHM codec refused; exact sentinels preserved; no unpaired-root ledger create/reopen claim"
             );
         }
         let outer = test_root();
