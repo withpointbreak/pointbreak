@@ -11,6 +11,8 @@ mod enrollment_controls {
     use enrollment::{EvidenceRole as N, EvidenceStage as Stage, RetainedEvidence};
     use serde_json::{Value, json};
 
+    #[cfg(windows)]
+    use super::super::test_fixture::private_root_facts as s18_root_facts;
     use super::super::{enrollment, ledger};
     use super::native::private_acl::{
         Kind, SYSTEM, TokenFailure, absent_thread_token, fault, parse, token_user,
@@ -1355,29 +1357,6 @@ mod enrollment_controls {
             );
         }
     }
-    #[cfg(windows)]
-    fn s18_root_facts(
-        path: &Path,
-    ) -> std::result::Result<
-        (native::BorrowedMetadata, native::private_acl::Descriptor),
-        Box<dyn std::error::Error>,
-    > {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use std::os::windows::io::AsHandle as _;
-        let file = fs::OpenOptions::new()
-            .access_mode(0x0002_0080)
-            .share_mode(7)
-            .custom_flags(0x0020_0000 | 0x0200_0000)
-            .open(path)?;
-        // Detached identity and validated owner/DACL only; close the observation
-        // handle before any rename. This helper changes no permissions or guards.
-        Ok(native::windows_acl::borrowed_private_descriptor(
-            file.as_handle(),
-            path,
-            Kind::Root,
-        )?)
-    }
-
     #[cfg(windows)]
     #[ignore = "diagnostic only: separately approved nonadmin owner-console sequence"]
     #[test]
