@@ -1238,6 +1238,47 @@ mod enrollment_controls {
                 }
                 _ => database(&path),
             };
+            #[cfg(windows)]
+            let root_facts = (kind == 0).then(|| {
+                super::super::owner::require_quiescent().unwrap();
+                (
+                    s18_root_facts(&path).unwrap(),
+                    s18_root_facts(foreign.path()).unwrap(),
+                )
+            });
+            #[cfg(windows)]
+            let unchanged_root = |at: &Path| {
+                let (original, destination_parent) = root_facts.as_ref().unwrap();
+                assert_eq!(&s18_root_facts(at).unwrap(), original);
+                assert_eq!(&s18_root_facts(foreign.path()).unwrap(), destination_parent);
+            };
+            #[cfg(windows)]
+            let absent = |at: &Path| {
+                assert_eq!(
+                    fs::symlink_metadata(at).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound,
+                    "S18 root control requires absence at {at:?}"
+                );
+            };
+            #[cfg(windows)]
+            let root_rename_control = |phase: &str| {
+                super::super::owner::require_quiescent().unwrap();
+                absent(&replacement);
+                unchanged_root(&path);
+                fs::rename(&path, &replacement).unwrap();
+                absent(&path);
+                unchanged_root(&replacement);
+                fs::rename(&replacement, &path).unwrap();
+                absent(&replacement);
+                unchanged_root(&path);
+                println!(
+                    "S18 root {phase}: same-root rename/return and unchanged identity/descriptor"
+                );
+            };
+            #[cfg(windows)]
+            if kind == 0 {
+                root_rename_control("before guard");
+            }
             let changed = std::rc::Rc::new(std::cell::Cell::new(false));
             let flag = changed.clone();
             let result = guarded(&path, |r, g| {
@@ -1268,6 +1309,11 @@ mod enrollment_controls {
                     vec![(checked_target, kind == 0)]
                 };
                 let check = ledger::access(r, g, &check_paths).unwrap();
+                #[cfg(windows)]
+                if kind == 0 {
+                    unchanged_root(&path);
+                    absent(&replacement);
+                }
                 match fs::rename(&target, &replacement) {
                     Ok(()) => {
                         if kind == 0 {
@@ -1279,7 +1325,14 @@ mod enrollment_controls {
                     }
                     Err(e) => {
                         #[cfg(windows)]
-                        assert_eq!(e.raw_os_error(), Some(32));
+                        if kind == 0 {
+                            assert!(matches!(e.raw_os_error(), Some(5 | 32)), "{e}");
+                            unchanged_root(&path);
+                            absent(&replacement);
+                            println!("S18 root held rename denied: raw={:?}", e.raw_os_error());
+                        } else {
+                            assert_eq!(e.raw_os_error(), Some(32));
+                        }
                         #[cfg(not(windows))]
                         panic!("unexpected rename failure: {e}");
                     }
@@ -1287,6 +1340,15 @@ mod enrollment_controls {
                 check.finish()
             });
             assert_eq!(result.is_err(), changed.get());
+            #[cfg(windows)]
+            if kind == 0 && !changed.get() {
+                // The same Access finished successfully above. All owned guards
+                // have now dropped; exclusion is attributed only to this bundle.
+                root_rename_control("after guard");
+                println!(
+                    "S18 root: exclusion associated with complete guard lifetime in this fixture"
+                );
+            }
             println!(
                 "S18 subject {kind}: replacement={}, otherwise native exclusion",
                 changed.get()
@@ -1294,11 +1356,32 @@ mod enrollment_controls {
         }
     }
     #[cfg(windows)]
+    fn s18_root_facts(
+        path: &Path,
+    ) -> std::result::Result<
+        (native::BorrowedMetadata, native::private_acl::Descriptor),
+        Box<dyn std::error::Error>,
+    > {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsHandle as _;
+        let file = fs::OpenOptions::new()
+            .access_mode(0x0002_0080)
+            .share_mode(7)
+            .custom_flags(0x0020_0000 | 0x0200_0000)
+            .open(path)?;
+        // Detached identity and validated owner/DACL only; close the observation
+        // handle before any rename. This helper changes no permissions or guards.
+        Ok(native::windows_acl::borrowed_private_descriptor(
+            file.as_handle(),
+            path,
+            Kind::Root,
+        )?)
+    }
+
+    #[cfg(windows)]
     #[ignore = "diagnostic only: separately approved nonadmin owner-console sequence"]
     #[test]
     fn enrollment_s18_root_rename_diagnostic() {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use std::os::windows::io::AsHandle as _;
         type Diagnostic<T> = std::result::Result<T, Box<dyn std::error::Error>>;
         // SAFETY: the operator admits one isolated disposable diagnostic process.
         let _owner = unsafe { crate::session::append_progress::owner::isolated_test_owner() };
@@ -1317,16 +1400,7 @@ mod enrollment_controls {
                 }
             };
             let facts = |p: &Path| -> Diagnostic<_> {
-                let file = fs::OpenOptions::new()
-                    .access_mode(0x0002_0080)
-                    .share_mode(7)
-                    .custom_flags(0x0020_0000 | 0x0200_0000)
-                    .open(p)?;
-                let facts = native::windows_acl::borrowed_private_descriptor(
-                    file.as_handle(),
-                    p,
-                    Kind::Root,
-                )?;
+                let facts = s18_root_facts(p)?;
                 println!("S18 facts {p:?}: {facts:?}; nonimpersonating TokenUser equals owner");
                 Ok(facts) // Only detached values escape; the observation handle closes here.
             };
