@@ -3629,6 +3629,7 @@ mod instrumented {
             profile: &str,
             barrier_root: Option<&Path>,
         ) -> Result<Self, String> {
+            let startup_deadline = Instant::now() + Duration::from_secs(30);
             let mut command = Command::new(&request.product_binary);
             command
                 .args([
@@ -3710,7 +3711,7 @@ mod instrumented {
                 *stderr_sink.lock().unwrap_or_else(PoisonError::into_inner) = buffer;
             });
 
-            Ok(Self {
+            let inspector = Self {
                 child,
                 endpoint: InspectorEndpoint {
                     address: format!("{host}:{port}"),
@@ -3718,7 +3719,15 @@ mod instrumented {
                 },
                 stderr,
                 process_identity_sha256,
-            })
+            };
+            // The shell banner advertises its socket before its data child is
+            // initialized. Observe startup only: strict/cold probes must not
+            // acquire a profile, read Timeline data, or request a rebuild here.
+            wait_for_inspector_child(startup_deadline, || {
+                inspector.endpoint.json("/api/derived-access/status")
+            })?;
+            // The complete RAII owner above kills/reaps the shell on failure.
+            Ok(inspector)
         }
 
         fn ensure_ready(&self) -> Result<(), String> {
@@ -3751,6 +3760,54 @@ mod instrumented {
             let ready =
                 status == 200 && value.get("availability").and_then(Value::as_str) == Some("ready");
             Ok((ready, profile_readiness_summary(status, &value)))
+        }
+    }
+
+    // Match the status-only startup contract used by the integration Inspector
+    // harness. A detached observation admits requests, never derived authority.
+    fn wait_for_inspector_child(
+        deadline: Instant,
+        mut observe: impl FnMut() -> Result<(u16, Value), String>,
+    ) -> Result<(), String> {
+        let mut epoch = None;
+        loop {
+            let (http_status, status) = observe()?;
+            if http_status != 200
+                || status["schema"] != "pointbreak.inspect-derived-access-status"
+                || status["version"] != 1
+                || status["child"]["observationOnly"] != true
+                || status["servingCurrent"] != false
+            {
+                return Err("Inspector child startup status contract invalid".to_owned());
+            }
+            let observed_epoch = status["child"]["epoch"]
+                .as_u64()
+                .filter(|epoch| *epoch > 0)
+                .ok_or_else(|| "Inspector child startup omitted its epoch".to_owned())?;
+            if *epoch.get_or_insert(observed_epoch) != observed_epoch {
+                return Err("Inspector child replaced during startup".to_owned());
+            }
+            let state = match status["child"]["state"].as_str() {
+                Some(state @ ("starting" | "initializing" | "running" | "idle" | "completed")) => {
+                    state
+                }
+                Some("unknown" | "unavailable") => {
+                    return Err("Inspector child failed during startup".to_owned());
+                }
+                _ => return Err("Inspector child startup state invalid".to_owned()),
+            };
+            if matches!(state, "idle" | "completed")
+                && status["child"]["operation"].is_null()
+                && status["child"]["observationPending"] == false
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "Inspector child did not initialize; last child state: {state}"
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -8524,6 +8581,61 @@ mod instrumented {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn startup_status(state: &str, epoch: u64, pending: bool) -> Value {
+            json!({
+                "schema": "pointbreak.inspect-derived-access-status", "version": 1,
+                "servingCurrent": false, "availability": "unavailable",
+                "child": {"epoch": epoch, "state": state, "operation": null,
+                    "observationOnly": true, "observationPending": pending},
+            })
+        }
+
+        #[test]
+        fn inspector_startup_waits_for_same_child_without_data_reads() {
+            let mut observations = [
+                startup_status("starting", 1, false),
+                startup_status("initializing", 1, false),
+                startup_status("idle", 1, true),
+                startup_status("running", 1, true),
+                startup_status("completed", 1, false),
+            ]
+            .into_iter();
+            wait_for_inspector_child(Instant::now() + Duration::from_secs(1), || {
+                Ok((200, observations.next().expect("one status per poll")))
+            })
+            .expect("initialized child");
+            assert!(observations.next().is_none());
+        }
+
+        #[test]
+        fn inspector_startup_refuses_failure_replacement_and_timeout() {
+            for state in ["unknown", "unavailable"] {
+                let error = wait_for_inspector_child(Instant::now(), || {
+                    Ok((200, startup_status(state, 1, false)))
+                })
+                .unwrap_err();
+                assert_eq!(error, "Inspector child failed during startup");
+            }
+            let mut observations = [
+                startup_status("starting", 1, false),
+                startup_status("idle", 2, false),
+            ]
+            .into_iter();
+            let error = wait_for_inspector_child(Instant::now() + Duration::from_secs(1), || {
+                Ok((200, observations.next().unwrap()))
+            })
+            .unwrap_err();
+            assert_eq!(error, "Inspector child replaced during startup");
+            let error = wait_for_inspector_child(Instant::now(), || {
+                Ok((200, startup_status("initializing", 1, false)))
+            })
+            .unwrap_err();
+            assert_eq!(
+                error,
+                "Inspector child did not initialize; last child state: initializing"
+            );
+        }
 
         #[test]
         fn readiness_summary_keeps_only_known_protocol_labels() {
