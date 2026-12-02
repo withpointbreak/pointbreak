@@ -229,7 +229,7 @@ impl CaptureOptions {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(super) fn summary(&self) -> Option<&str> {
         self.summary.as_deref()
     }

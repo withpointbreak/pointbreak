@@ -1224,7 +1224,7 @@ fn create_file(
         retained.same(&file)?;
         // E6 in particular inspects the real EMPTY created selector before S.
         let check = ledger::access(root, guard, objects)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         super::consumer::validate_publication(&native::root_snapshot(root)?.canonical)?;
         file.write_all(bytes).map_err(io)?;
         file.sync_all().map_err(io)?;
@@ -1244,7 +1244,7 @@ fn publish(
     objects: &[(PathBuf, bool)],
 ) -> Result<()> {
     let check = ledger::access(root, guard, objects)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     super::consumer::validate_publication(canonical)?;
     let journal = LocalJournal::new(canonical);
     journal.create_record_once(key, bytes)?;

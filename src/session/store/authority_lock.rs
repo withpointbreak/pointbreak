@@ -138,7 +138,7 @@ impl StoreAuthorityLock {
 
     /// Enrolled callers retain the physical root and require the already
     /// provisioned authority leaf. No directory/leaf creation or symlink follow.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(in crate::session) fn try_acquire_existing(store_root: &Path) -> Result<Option<Self>> {
         Self::try_acquire_inner(store_root, false)
     }
