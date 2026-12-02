@@ -339,7 +339,8 @@ source/caller review and separately admitted dependency, target and capacity rea
 ### Experimental repository-backed capture on Windows
 
 The private Windows Change entry admits initial capture on a disposable, clone-local Git
-repository on fixed local NTFS. Provision the empty store at the resolved Git common
+repository on fixed local NTFS. Pass the worktree root as the repository. Provision
+the empty store at the resolved Git common
 directory's `pointbreak` child with the enrolled store's protected owner DACL. The
 command uses the existing owned-process, authority-lock, enrollment and append path.
 Selection, advancing capture and Inspector require separate Windows reader qualification.

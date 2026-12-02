@@ -337,7 +337,24 @@ impl Consumer {
             }
             Ok(())
         })?;
+        #[cfg(windows)]
+        let repository = native::repository_root(repo)?;
         let common = CommonDirPaths::resolve(repo)?;
+        #[cfg(windows)]
+        let common_handle = {
+            use crate::session::store::family_topology::ntfs;
+            // The caller must name the ordinary worktree root. Retain its physical
+            // .git child before the first possible creation of a clone lock.
+            let dot_git = ntfs::open(&repo.join(".git"), true, true, false)?;
+            let discovered = ntfs::open(common.common_dir(), true, false, false)?;
+            if file_identity(&dot_git)? != file_identity(&discovered)? {
+                return Err(refuse(
+                    "Windows initial capture requires a clone-local Git common directory",
+                ));
+            }
+            repository.validate_live()?;
+            dot_git
+        };
         let clone = Rc::new(
             if provision {
                 CloneBindingGuard::try_acquire(common.common_dir())?
@@ -369,8 +386,7 @@ impl Consumer {
                 &canonical,
                 native::private_acl::Kind::Root,
             )?;
-            let parent = ntfs::open(common.common_dir(), true, true, false)?;
-            if file_identity(&parent)?
+            if file_identity(&common_handle)?
                 != file_identity(
                     clone
                         .retained_directories()
@@ -381,7 +397,7 @@ impl Consumer {
             {
                 return Err(refuse("Git common directory changed"));
             }
-            parent.sync_all().map_err(io)?;
+            common_handle.sync_all().map_err(io)?;
             file
         };
         #[cfg(target_os = "macos")]
@@ -395,31 +411,6 @@ impl Consumer {
             }
             Err(error) => return Err(io(error)),
         }
-        #[cfg(windows)]
-        let repository = {
-            let worktree = crate::paths::RepositoryPaths::resolve(repo)?;
-            let handle = native::repository_root(worktree.worktree_root())?;
-            let dot_git = crate::session::store::family_topology::ntfs::open(
-                &worktree.worktree_root().join(".git"),
-                true,
-                false,
-                false,
-            )?;
-            if file_identity(&dot_git)?
-                != file_identity(
-                    clone
-                        .retained_directories()
-                        .last()
-                        .ok_or_else(|| refuse("missing Git common directory"))?
-                        .1,
-                )?
-            {
-                return Err(refuse(
-                    "Windows initial capture requires a clone-local Git common directory",
-                ));
-            }
-            handle
-        };
         #[cfg(target_os = "macos")]
         let repository =
             native::read_root(crate::paths::RepositoryPaths::resolve(repo)?.worktree_root())?;
@@ -429,6 +420,14 @@ impl Consumer {
         if file_identity(&pinned_store)? != file_identity(native::retained_root_file(&root)?)? {
             return Err(refuse("physical store root changed during admission"));
         }
+        #[cfg(windows)]
+        let named_authority = crate::session::store::family_topology::ntfs::open(
+            &canonical.join("authority.writer.lock"),
+            false,
+            provision,
+            provision,
+        )?;
+        #[cfg(target_os = "macos")]
         let named_authority =
             open_identity_path(&canonical.join("authority.writer.lock"), false, provision)?;
         let witness = file_identity(&named_authority)?;

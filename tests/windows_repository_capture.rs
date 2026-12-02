@@ -46,7 +46,7 @@ impl Fixture {
             .env("POINTBREAK_ACTOR_ID", "actor:consumer-test")
             .env("POINTBREAK_DERIVED_ACCESS", "off")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "NUL")
+            .env("GIT_CONFIG_GLOBAL", self.home.join("empty.gitconfig"))
             .current_dir(&self.repo)
             .args(["__owned-change-v1", &"1".repeat(64), mode, "change"])
             .arg(if capture { "capture" } else { "create" })
@@ -159,6 +159,7 @@ fn interrupted_initial_capture_retains_repository_and_original_attempt() {
     assert!(base.is_absolute() && store.is_dir());
     assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+    File::create_new(home.join("empty.gitconfig")).unwrap();
     fs::create_dir(home.join("keys")).unwrap();
     let key = pointbreak::keys::generate_key_in(
         &home.join("keys"),
