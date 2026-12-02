@@ -1,6 +1,7 @@
 //! Quiescent, descriptor-relative provisioning and publication for stable layout.
 //! No handle here survives into a native SQL scope.
 use std::fs::File;
+#[cfg(target_os = "macos")]
 use std::io::Write as _;
 #[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
@@ -96,7 +97,7 @@ fn write_at(parent: &File, name: &str, bytes: &[u8]) -> Result<()> {
     validate_at(parent, name, &file, false)
 }
 #[cfg(target_os = "macos")]
-fn rename_at(from: &File, old: &str, to: &File, new: &str) -> Result<()> {
+fn rename_at(from: &File, old: &str, to: &File, new: &str, _directory: bool) -> Result<()> {
     super::super::audit::check()?;
     let old = leaf(old)?;
     let new = leaf(new)?;
@@ -264,7 +265,7 @@ impl ReadContext {
         }
         generation.sync_all().map_err(fail)?;
         dirs.validate()?;
-        rename_at(&dirs.staging, id, &dirs.generations, id)?;
+        rename_at(&dirs.staging, id, &dirs.generations, id, true)?;
         validate_at(&dirs.generations, id, &generation, true)?;
         dirs.sync()?;
         native::root_snapshot(&self.root)?;
@@ -284,7 +285,13 @@ impl ReadContext {
         let bytes = canonical_json_bytes(&serde_json::to_value(publication)?)?;
         write_at(&dirs.publication_staging, &name, &bytes)?;
         dirs.validate()?;
-        rename_at(&dirs.publication_staging, &name, &dirs.publications, &name)?;
+        rename_at(
+            &dirs.publication_staging,
+            &name,
+            &dirs.publications,
+            &name,
+            false,
+        )?;
         dirs.sync()?;
         native::root_snapshot(&self.root)?;
         Ok(())

@@ -98,8 +98,12 @@ impl<'a> RetainedEvidence<'a> {
             ),
             (EvidenceRole::ProjectionGeneration, generation.to_path_buf()),
         ] {
-            self.members
-                .push(RetainedMember::capture(role, path, Some(true))?);
+            self.members.push(RetainedMember::capture_with_barrier(
+                role,
+                path,
+                Some(true),
+                !published,
+            )?);
         }
         Ok(())
     }

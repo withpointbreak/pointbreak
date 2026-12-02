@@ -47,6 +47,7 @@ fn relative(
     disposition: u32,
     access: u32,
 ) -> Result<File> {
+    super::super::owner::require_quiescent()?;
     super::super::audit::visit()?;
     let mut chars = leaf(name)?;
     let len = (chars.len() * 2) as u16;
@@ -146,6 +147,7 @@ pub(in crate::session::append_progress) fn open_at(
     )
 }
 pub(in crate::session::append_progress) fn sync_directory(directory: &File) -> Result<()> {
+    super::super::owner::require_quiescent()?;
     // Reopen the retained object for a write barrier only during explicit recovery.
     let raw = unsafe {
         ReOpenFile(
@@ -183,8 +185,8 @@ pub(in crate::session::append_progress) fn rename_at(
     old: &str,
     to: &File,
     new: &str,
+    directory: bool,
 ) -> Result<()> {
-    let directory = !old.ends_with(".json");
     let source = relative(from, old, directory, FILE_OPEN, FILE_GENERIC_READ | DELETE)?;
     let chars = leaf(new)?;
     let offset = mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
@@ -211,6 +213,9 @@ pub(in crate::session::append_progress) fn rename_at(
             FileRenameInformation,
         )
     };
+    if status > 0 {
+        super::super::owner::terminal();
+    }
     if status != 0 {
         return Err(fail(format_args!("rename {old}: {status:#x}")));
     }

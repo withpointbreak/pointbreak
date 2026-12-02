@@ -289,10 +289,17 @@ impl ReadContext {
             &self.clone,
             &self.common,
         )?;
-        if resolved.store_dir()
-            != crate::paths::CommonDirPaths::from_common_dir(&self.common).store_dir()
-            || resolved.derived_access_profile() != self.profile
-        {
+        #[cfg(target_os = "macos")]
+        let same_store = resolved.store_dir() == self.store;
+        #[cfg(windows)]
+        let same_store = resolved.store_dir()
+            == crate::paths::CommonDirPaths::from_common_dir(&self.common).store_dir()
+            && resolved
+                .store_dir()
+                .canonicalize()
+                .map_err(|e| ShoreError::Message(e.to_string()))?
+                == self.store;
+        if !same_store || resolved.derived_access_profile() != self.profile {
             return Err(ShoreError::Message(
                 "owned data store resolution changed".into(),
             ));
@@ -308,22 +315,7 @@ impl ReadContext {
         self.profile
     }
     pub(super) fn validate_resolution(&self) -> Result<()> {
-        owner::require_quiescent()?;
-        let repository = native::root_snapshot(&self.repository_root)?.canonical;
-        let resolved = crate::session::store::resolution::resolve_owned_data_store(
-            &repository,
-            &self.clone,
-            &self.common,
-        )?;
-        if resolved.store_dir()
-            != crate::paths::CommonDirPaths::from_common_dir(&self.common).store_dir()
-            || resolved.derived_access_profile() != self.profile
-        {
-            return Err(ShoreError::Message(
-                "owned data store resolution changed".into(),
-            ));
-        }
-        Ok(())
+        self.backend().map(|_| ())
     }
     pub(in crate::session) fn observe(&self) -> Result<ProgressReadFence> {
         observe(self)

@@ -319,6 +319,16 @@ impl<'a> RetainedMember<'a> {
         })
     }
     fn capture(role: EvidenceRole, path: PathBuf, required: Option<bool>) -> Result<Self> {
+        Self::capture_with_barrier(role, path, required, false)
+    }
+    fn capture_with_barrier(
+        role: EvidenceRole,
+        path: PathBuf,
+        required: Option<bool>,
+        writer_barrier: bool,
+    ) -> Result<Self> {
+        #[cfg(not(windows))]
+        let _ = writer_barrier;
         // Only pre-SQL capture may inspect/open the fixed canonical namespace.
         // Some(true) requires presence, Some(false) absence, None permits either.
         if !exists(&path)? {
@@ -354,10 +364,15 @@ impl<'a> RetainedMember<'a> {
         {
             use std::os::windows::fs::OpenOptionsExt as _;
             options
-                .write(matches!(
-                    role,
-                    EvidenceRole::Progress | EvidenceRole::Incarnations | EvidenceRole::Incarnation
-                ))
+                .write(
+                    writer_barrier
+                        || matches!(
+                            role,
+                            EvidenceRole::Progress
+                                | EvidenceRole::Incarnations
+                                | EvidenceRole::Incarnation
+                        ),
+                )
                 .custom_flags(0x0020_0000 | if role.directory() { 0x0200_0000 } else { 0 });
         }
         let file = options.open(&path).map_err(io)?;
@@ -1033,11 +1048,6 @@ impl<'a> RetainedEvidence<'a> {
             )
         }) {
             if let Some(file) = member.file() {
-                #[cfg(windows)]
-                if self.projection_target() {
-                    native::ntfs_recovery::sync_directory(file)?;
-                    continue;
-                }
                 file.sync_all().map_err(io)?;
             }
         }

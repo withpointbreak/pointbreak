@@ -205,3 +205,10 @@ before execution. SSH may stage/build/collect Windows evidence; it cannot execut
 Failures stop the attempt and preserve output and fixtures. Inspect the first failure before any
 new attempt under the campaign's finite budget. Ordinary macOS fixture roots are also retained;
 no automatic deletion is authorized by these scripts. No Linux native success is claimed.
+
+The ignored Windows repository current-read test calls Windows PowerShell 5.1 with
+`windows-current-inspector.ps1`. The driver records the pre-recovery HTTP response,
+clicks the recovery action in a fresh Edge profile, and checks the visible current
+Revision against the signed capture. The assigned fixture holds the response bodies,
+Inspector screenshot and exact Revision result. The separate `-BrowserProbe` mode
+checks Edge against a blank page during launcher preparation.

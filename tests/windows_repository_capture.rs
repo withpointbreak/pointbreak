@@ -19,6 +19,7 @@ struct Fixture {
     evidence: PathBuf,
     key: PathBuf,
     git: PathBuf,
+    profile: &'static str,
 }
 
 impl Fixture {
@@ -44,7 +45,7 @@ impl Fixture {
             .env("TMP", &self.home)
             .env("POINTBREAK_HOME", &self.home)
             .env("POINTBREAK_ACTOR_ID", "actor:consumer-test")
-            .env("POINTBREAK_DERIVED_ACCESS", "off")
+            .env("POINTBREAK_DERIVED_ACCESS", self.profile)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.home.join("empty.gitconfig"))
             .current_dir(&self.repo)
@@ -148,9 +149,7 @@ fn ids(paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-#[test]
-#[ignore = "requires the bound normal owner console and its fresh protected NTFS fixture"]
-fn interrupted_initial_capture_retains_repository_and_original_attempt() {
+fn fresh_fixture(profile: &'static str) -> Fixture {
     let base = PathBuf::from(std::env::var_os("POINTBREAK_NTFS_FIXTURE").unwrap());
     let repo = base.join("repo");
     let home = base.join("home");
@@ -166,13 +165,21 @@ fn interrupted_initial_capture_retains_repository_and_original_attempt() {
         &pointbreak::keys::KeyName::parse("consumer").unwrap(),
     )
     .unwrap();
-    let fixture = Fixture {
+    Fixture {
         repo,
         home,
         evidence,
         key: key.private_key_path().to_owned(),
         git: PathBuf::from(std::env::var_os("POINTBREAK_NTFS_GIT").unwrap()),
-    };
+        profile,
+    }
+}
+
+#[test]
+#[ignore = "requires the bound normal owner console and its fresh protected NTFS fixture"]
+fn interrupted_initial_capture_retains_repository_and_original_attempt() {
+    let fixture = fresh_fixture("off");
+    let store = fixture.repo.join(".git/pointbreak");
     let create = parse(&fixture.run("create", "enroll-empty", false, 0));
     assert_eq!(create["complete"], true);
     fs::write(
@@ -358,4 +365,75 @@ fn interrupted_initial_capture_retains_repository_and_original_attempt() {
     assert_eq!(fs::read(&artifact).unwrap(), object);
     assert_eq!(ids(&names), original_ids);
     println!("PASS repository, signed plan, artifact and original attempt survive completed retry");
+}
+
+#[test]
+#[ignore = "requires the normal Windows owner console, bound browser and a fresh NTFS fixture"]
+fn current_read_before_recovery_then_inspector_shows_captured_revision() {
+    let fixture = fresh_fixture("sqlite-wal-bodyless-v1");
+    let store = fixture.repo.join(".git/pointbreak");
+    let change = parse(&fixture.run("create", "enroll-empty", false, 0));
+    fs::write(
+        fixture.repo.join("actual.txt"),
+        b"Windows Inspector current-read fixture\n",
+    )
+    .unwrap();
+    let capture = parse(&fixture.run("capture", "resume", true, 0));
+    assert_eq!(change["changeId"], capture["changeId"]);
+    assert_eq!(capture["complete"], true);
+    assert!(!store.join("derived").exists());
+    let parents = ["operations", "artifacts/objects", "events"];
+    let immutable = || {
+        parents
+            .iter()
+            .flat_map(|dir| files(&store.join(dir)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = immutable();
+    let paths: Vec<_> = before.keys().cloned().collect();
+    let identities = ids(&paths);
+    let ledger =
+        owned_capture_ledger::capture_ledger_snapshot(&store, &fixture.evidence, "before-read");
+    let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let driver =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/windows-current-inspector.ps1");
+    let status = Command::new(ps)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+        .arg(driver)
+        .env("POINTBREAK_NTFS_PRODUCT", env!("CARGO_BIN_EXE_pointbreak"))
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "see retained owner-console browser diagnostics"
+    );
+    let report: Value =
+        serde_json::from_slice(&fs::read(fixture.evidence.join("inspector-result.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["changeId"], capture["changeId"]);
+    assert_eq!(report["revisionId"], capture["revision"]["revisionId"]);
+    assert_eq!(
+        report["artifactHash"],
+        capture["revision"]["objectArtifactContentHash"]
+    );
+    assert_eq!(report["beforeRecovery"]["code"], "projection_unstable");
+    assert_eq!(report["beforeRecovery"]["httpStatus"], 503);
+    assert_eq!(report["recoveryPosts"], 1);
+    assert_eq!(report["currentChoices"], 1);
+    assert_eq!(
+        fs::read_dir(store.join("derived/publications"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(immutable(), before);
+    assert_eq!(ids(&paths), identities);
+    assert_eq!(
+        owned_capture_ledger::capture_ledger_snapshot(&store, &fixture.evidence, "after-inspector"),
+        ledger
+    );
+    println!(
+        "PASS Inspector displayed the captured Revision as current and authority remained unchanged"
+    );
 }
