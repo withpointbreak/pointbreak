@@ -54,7 +54,7 @@ pub fn run_owned_data_request(
         ));
     }
     let _work = super::enter_data_work(request.limits, cancelled.clone())?;
-    let context = ReadContext::begin(
+    let mut context = ReadContext::begin(
         &request.repository,
         &request.request_id,
         &request.enrollment_actor,
@@ -62,7 +62,7 @@ pub fn run_owned_data_request(
     match request.operation {
         OwnedDataOperation::Identity => context.identity_document(),
         OwnedDataOperation::Rebuild => {
-            let publication = enrolled::rebuild(&context, cancelled)?;
+            let publication = enrolled::rebuild(&mut context, cancelled)?;
             Ok(serde_json::json!({"version":1,"operation":"rebuild","publication":publication}))
         }
         OwnedDataOperation::ReviewCursor {

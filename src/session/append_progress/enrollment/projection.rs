@@ -197,10 +197,11 @@ impl<'a> RetainedEvidence<'a> {
             layout.root().to_path_buf(),
             Some(true),
         )?;
-        let staging = RetainedMember::capture(
+        let staging = RetainedMember::capture_with_barrier(
             EvidenceRole::Staging,
             layout.root().join("staging"),
             Some(true),
+            true,
         )?;
         let parent = staging
             .file()
@@ -302,9 +303,6 @@ impl<'a> RetainedEvidence<'a> {
         }
         main.sync_all().map_err(io)?;
         directory.sync_all().map_err(io)?;
-        #[cfg(windows)]
-        native::ntfs_recovery::sync_directory(parent)?;
-        #[cfg(target_os = "macos")]
         parent.sync_all().map_err(io)?;
         drop(main);
         drop(directory);

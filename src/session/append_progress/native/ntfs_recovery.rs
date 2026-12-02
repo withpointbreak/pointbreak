@@ -12,9 +12,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, UNICODE_STRING};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, ReOpenFile,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -146,26 +145,21 @@ pub(in crate::session::append_progress) fn open_at(
         FILE_GENERIC_READ | FILE_GENERIC_WRITE,
     )
 }
-pub(in crate::session::append_progress) fn sync_directory(directory: &File) -> Result<()> {
+/// Acquire the barrier before provisioning. Both handles deny delete sharing,
+/// so the admitted root remains pinned across the identity check and handoff.
+pub(in crate::session::append_progress) fn retain_writable_root(
+    root: &mut super::NativeRootHandle,
+) -> Result<()> {
     super::super::owner::require_quiescent()?;
-    // Reopen the retained object for a write barrier only during explicit recovery.
-    let raw = unsafe {
-        ReOpenFile(
-            directory.as_raw_handle(),
-            FILE_GENERIC_WRITE,
-            SHARE,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    };
-    if raw == INVALID_HANDLE_VALUE {
-        return Err(fail(std::io::Error::last_os_error()));
+    root.validate_live()?;
+    let writable =
+        crate::session::store::family_topology::ntfs::open(&root.canonical, true, true, false)?;
+    if file_identity(&writable)? != file_identity(&root.directory)? {
+        return Err(fail("rebuild root identity changed"));
     }
-    // SAFETY: ReOpenFile returned a new owned handle.
-    let writable = unsafe { File::from_raw_handle(raw) };
-    if file_identity(&writable)? != file_identity(directory)? {
-        return Err(fail("directory identity changed"));
-    }
-    writable.sync_all().map_err(fail)
+    windows_acl::borrowed_private_descriptor(writable.as_handle(), &root.canonical, Kind::Root)?;
+    root.directory = writable;
+    root.validate_live()
 }
 pub(in crate::session::append_progress) fn write_at(
     parent: &File,
@@ -222,6 +216,6 @@ pub(in crate::session::append_progress) fn rename_at(
     if file_identity(&source)? != file_identity(&open_at(to, new, directory, false)?)? {
         return Err(fail("promoted namespace changed"));
     }
-    sync_directory(from)?;
-    sync_directory(to)
+    from.sync_all().map_err(fail)?;
+    to.sync_all().map_err(fail)
 }

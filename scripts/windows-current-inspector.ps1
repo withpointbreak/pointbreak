@@ -191,7 +191,8 @@ try {
         Save 'recovery-status.json' (Fetch ($origin+'/api/derived-access/status') $token)
         $after=Fetch ($origin+$changes) $token
         Save 'after-recovery.json' $after
-        Require ($after.status -eq 200) 'Changes read after recovery failed'
+        Require ((Test-Path -LiteralPath $publications) -and @(Get-ChildItem -File -LiteralPath $publications).Count -eq 1) 'Explicit recovery did not publish one generation; see inspector.stderr'
+        Require ($after.status -eq 200) 'Published generation could not serve the Changes read; see after-recovery.json'
         $selected=@($after.body.changes | Where-Object { $_.changeId -ceq $capture.changeId })
         Require ($selected.Count -eq 1) 'Captured Change absent from recovered page'
         $refs=@($selected[0].currentRevisionRefs)
@@ -231,6 +232,7 @@ try {
         $diagnostic=$serverErr.Result
         if ($token) { $diagnostic=$diagnostic.Replace($token,'[redacted]') }
         [IO.File]::WriteAllText((Join-Path $evidence 'inspector.stderr'),$diagnostic,$utf8)
+        if ($diagnostic -match '(?m)^owned Inspector rebuild failed: .+$') { Write-Output $matches[0] }
     }
     $http.Dispose()
 }

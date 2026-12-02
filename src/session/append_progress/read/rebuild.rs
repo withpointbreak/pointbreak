@@ -118,12 +118,6 @@ fn rename_at(from: &File, old: &str, to: &File, new: &str, _directory: bool) -> 
     from.sync_all().map_err(fail)?;
     to.sync_all().map_err(fail)
 }
-fn sync_directory(file: &File) -> Result<()> {
-    #[cfg(windows)]
-    return native::ntfs_recovery::sync_directory(file);
-    #[cfg(target_os = "macos")]
-    file.sync_all().map_err(fail)
-}
 struct Directories<'a> {
     root: &'a File,
     derived: File,
@@ -171,7 +165,7 @@ impl<'a> Directories<'a> {
             &self.derived,
             self.root,
         ] {
-            sync_directory(file)?;
+            file.sync_all().map_err(fail)?;
         }
         self.validate()
     }
@@ -197,10 +191,12 @@ impl ReadContext {
         Ok(())
     }
     pub(in crate::session) fn provision_rebuild_layout(
-        &self,
+        &mut self,
         layout: &GenerationLayout,
     ) -> Result<()> {
         self.require_stable_layout(layout)?;
+        #[cfg(windows)]
+        native::ntfs_recovery::retain_writable_root(&mut self.root)?;
         let root = native::retained_root_file(&self.root)?;
         let dirs = Directories::open(root, true)?;
         let lock = open_at(root, "derived.rebuild.lock", false, true)?;
@@ -225,7 +221,7 @@ impl ReadContext {
         let file = open_at(root, name, false, true)?;
         validate_at(root, name, &file, false)?;
         file.sync_all().map_err(fail)?;
-        sync_directory(root)?;
+        root.sync_all().map_err(fail)?;
         native::root_snapshot(&self.root)?;
         Ok(())
     }

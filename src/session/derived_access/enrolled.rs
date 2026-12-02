@@ -35,7 +35,7 @@ fn fail(error: impl std::fmt::Display) -> ShoreError {
 
 /// One explicit O(H) rebuild. Failure preserves staging and never retries.
 pub(in crate::session) fn rebuild(
-    context: &ReadContext,
+    context: &mut ReadContext,
     cancelled: Arc<AtomicBool>,
 ) -> Result<GenerationPublication> {
     if context.profile() != DerivedAccessProfile::SqliteWalBodylessV1 {

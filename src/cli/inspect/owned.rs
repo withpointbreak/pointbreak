@@ -930,10 +930,13 @@ fn enrolled_response(
                 Response::json_ok(value.to_string()),
                 enrolled_status("unavailable", None),
             ),
-            Err(error) => (
-                unavailable(&error.to_string()),
-                enrolled_status("unavailable", None),
-            ),
+            Err(error) => {
+                eprintln!("owned Inspector rebuild failed: {error}");
+                (
+                    unavailable(&error.to_string()),
+                    enrolled_status("unavailable", None),
+                )
+            }
         };
     }
     if method != "GET" {
