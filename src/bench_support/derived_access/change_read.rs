@@ -222,6 +222,7 @@ pub enum DerivedTimelineInvalidSignatureDiagnosticFaultV1 {
     None,
     AfterTrustStageIdentityRead,
     TrustStageReportsUnchangedIdentity,
+    BeforeFaultPreparation,
     AfterCarrierWrite,
 }
 
@@ -3721,7 +3722,7 @@ mod instrumented {
         }
 
         fn ensure_ready(&self) -> Result<(), String> {
-            if self.profile_is_ready()? {
+            if self.profile_readiness()?.0 {
                 return Ok(());
             }
             let (status, body) = self.endpoint.request("POST", "/api/derived-access/retry")?;
@@ -3732,27 +3733,54 @@ mod instrumented {
             }
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                if self.profile_is_ready()? {
+                let (ready, last_profile) = self.profile_readiness()?;
+                if ready {
                     return Ok(());
                 }
                 if Instant::now() >= deadline {
-                    let stderr = self
-                        .stderr
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone();
                     return Err(format!(
-                        "derived Change Inspector did not become ready; stderr: {stderr}"
+                        "derived Change Inspector did not become ready; last profile: {last_profile}"
                     ));
                 }
                 thread::sleep(Duration::from_millis(20));
             }
         }
 
-        fn profile_is_ready(&self) -> Result<bool, String> {
+        fn profile_readiness(&self) -> Result<(bool, Value), String> {
             let (status, value) = self.endpoint.json("/api/v2/profile")?;
-            Ok(status == 200 && value.get("availability").and_then(Value::as_str) == Some("ready"))
+            let ready =
+                status == 200 && value.get("availability").and_then(Value::as_str) == Some("ready");
+            Ok((ready, profile_readiness_summary(status, &value)))
         }
+    }
+
+    // Report only known protocol labels. Never echo arbitrary strings, tokens,
+    // authority cursors, or the response body into readiness diagnostics.
+    fn profile_readiness_summary(status: u16, value: &Value) -> Value {
+        let availability = match value.get("availability").and_then(Value::as_str) {
+            Some(label @ ("ready" | "migration_required" | "migration_in_progress")) => label,
+            None => "absent",
+            Some(_) => "unrecognized",
+        };
+        let code = match value.get("code").and_then(Value::as_str) {
+            Some(
+                label @ ("authority_conflicted"
+                | "authority_invalid"
+                | "reader_upgrade_required"
+                | "store_migration_required"
+                | "store_migration_in_progress"
+                | "projection_absent"
+                | "projection_rebuild_required"
+                | "projection_stale"
+                | "projection_invalid"
+                | "projection_unstable"
+                | "stale_projection"
+                | "moving_journal"),
+            ) => label,
+            None => "absent",
+            Some(_) => "unrecognized",
+        };
+        json!({"status": status, "availability": availability, "code": code})
     }
 
     impl Drop for InspectorChild {
@@ -4786,25 +4814,34 @@ mod instrumented {
                 return Err("Timeline signature fault-root carrier restoration drifted".to_owned());
             }
             let fault_request = request_for_timeline_fault_root(request, timeline_fault_root)?;
-            let restored_events = read_events_for_display(&fault_request.repository)
-                .map_err(|error| error.to_string())?
-                .0;
-            let restored_event = restored_events
-                .iter()
-                .find(|event| event.event_id.as_str() == trust_transition.signed_event_id)
-                .ok_or_else(|| "restored Timeline fault root omitted its carrier".to_owned())?;
-            let staged_trust = TrustSet::from_allowed_signers_file(
-                &allowed_signers_path_for_repo(&fault_request.repository)
-                    .map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
-            let recovery_signature_status = verify_event_signature(restored_event, &staged_trust)
+            // Before fault-root staging, its allowed-signers file may legitimately
+            // be absent. Only staged trust can support the valid-signature recovery
+            // check; the inventory and any armed restore guards still run below.
+            let recovery_signature_status = if fault_trust_restore.is_some() {
+                let restored_events = read_events_for_display(&fault_request.repository)
+                    .map_err(|error| error.to_string())?
+                    .0;
+                let restored_event = restored_events
+                    .iter()
+                    .find(|event| event.event_id.as_str() == trust_transition.signed_event_id)
+                    .ok_or_else(|| "restored Timeline fault root omitted its carrier".to_owned())?;
+                let staged_trust = TrustSet::from_allowed_signers_file(
+                    &allowed_signers_path_for_repo(&fault_request.repository)
+                        .map_err(|error| error.to_string())?,
+                )
                 .map_err(|error| error.to_string())?;
-            if recovery_signature_status != EventVerificationStatus::Valid {
-                return Err(
-                    "restored Timeline fault carrier did not recover valid trust".to_owned(),
-                );
-            }
+                let recovery_signature_status =
+                    verify_event_signature(restored_event, &staged_trust)
+                        .map_err(|error| error.to_string())?;
+                if recovery_signature_status != EventVerificationStatus::Valid {
+                    return Err(
+                        "restored Timeline fault carrier did not recover valid trust".to_owned(),
+                    );
+                }
+                Some(recovery_signature_status)
+            } else {
+                None
+            };
             if let Some(restore) = fault_trust_restore {
                 restore.restore()?;
             }
@@ -4813,7 +4850,10 @@ mod instrumented {
                 evidence.restore_fault(
                     restored_inventory.inventory_sha256,
                     restored_trust,
-                    recovery_signature_status.as_str().to_owned(),
+                    recovery_signature_status
+                        .ok_or_else(|| "successful Timeline fault omitted staged trust".to_owned())?
+                        .as_str()
+                        .to_owned(),
                 );
             }
             Ok::<(), String>(())
@@ -4847,6 +4887,10 @@ mod instrumented {
         let reference_trust_identity_staged_sha256 = timeline_trust_identity_sha256(request)?;
         if reference_trust_identity_staged_sha256 == authority_before.trust {
             return Err("Timeline invalid-signature reference trust was not staged".to_owned());
+        }
+
+        if fault == DerivedTimelineInvalidSignatureDiagnosticFaultV1::BeforeFaultPreparation {
+            return Err("injected pre-fault-preparation failure".to_owned());
         }
 
         // Prepare the second publication from its own authoritative root. No
@@ -8480,6 +8524,34 @@ mod instrumented {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn readiness_summary_keeps_only_known_protocol_labels() {
+            assert_eq!(
+                profile_readiness_summary(
+                    503,
+                    &json!({
+                        "code": "projection_rebuild_required",
+                        "message": "private diagnostic",
+                        "token": "secret",
+                    })
+                ),
+                json!({"status": 503, "availability": "absent", "code": "projection_rebuild_required"})
+            );
+            assert_eq!(
+                profile_readiness_summary(200, &json!({"availability": "ready"})),
+                json!({"status": 200, "availability": "ready", "code": "absent"})
+            );
+            assert_eq!(
+                profile_readiness_summary(
+                    503,
+                    &json!({
+                        "availability": "secret", "code": "secret", "body": "secret",
+                    })
+                ),
+                json!({"status": 503, "availability": "unrecognized", "code": "unrecognized"})
+            );
+        }
 
         #[test]
         fn exact_control_parser_requires_one_named_passing_test() {
