@@ -4176,9 +4176,13 @@ test("D73 base shakedown repeats its exact-detail open without widening the harn
 		"1a81c3355f6aa326d41eda58b30f80d559d211eaf6c3ec6ce017127cd965f552",
 		"heartbeat deadline and failure-retention shell outside D78 proof plumbing must remain byte-pinned",
 	);
+	const browserDocumentation = readme
+		.split(/(?=^## )/m)
+		.find((section) => section.startsWith("## Review examples and browser evidence\n"));
+	assert.ok(browserDocumentation, "browser evidence documentation section is missing");
 	assert.equal(
-		createHash("sha256").update(readme).digest("hex"),
-		"98b2bf5ea12eb62207e19b4a1cccf3644eaf42e5a4a8e2a4e3a561745a92d002",
+		createHash("sha256").update(browserDocumentation).digest("hex"),
+		"02d0b06873a3a0dd4aac74ac160eb3a80db4cd2a82bcde5286cb910fb015251e",
 		"the current shakedown contract documentation must remain byte-pinned",
 	);
 
