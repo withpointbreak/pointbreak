@@ -232,6 +232,8 @@ fn intervening_writer_invalidates_incomplete_replacement() {
     std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
     let immutable = files(&store.join("events"));
     writer.proceed();
+    writer.step(1, true);
+    writer.proceed();
     let stopped = writer.finish(&case);
     assert!(
         !stopped.status.success()
