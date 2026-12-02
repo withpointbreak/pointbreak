@@ -1,9 +1,10 @@
-//! Experimental initial capture under the binary's whole-command owner.
+//! Experimental capture under the binary's whole-command owner.
 //! The immutable operation plan is recovery state; C4 remains the sole publisher.
 use super::*;
+mod replacement;
 use crate::model::{EngagementType, ReviewTargetRef, TargetRef};
 use crate::session::append_progress::consumer::{Consumer, ConsumerAcknowledgement};
-use crate::session::event::{EventType, WorkObjectProposedPayload};
+use crate::session::event::{EventType, WorkObjectProposedPayload, Writer};
 use crate::session::store::backend::StoreBackend;
 use crate::session::workflow::capture::{
     PreparedCaptureMaterial, capture_proposal_payload, prepare_capture_material,
@@ -17,6 +18,12 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
         return Err(invalid_input(
             "owned_process_required; capture owner missing",
         ));
+    }
+    if matches!(
+        &options.transition,
+        ChangeCaptureTransitionV1::Advance { .. }
+    ) {
+        return replacement::capture(options);
     }
     validate_operation_id(&options.operation_id)?;
     let descriptor = initial_descriptor(&options)?;
@@ -58,6 +65,19 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
         persist_operation_plan(&plan_path, &plan)?;
         plan
     };
+    execute_capture(consumer, &options, material, plan, existing, None)
+}
+
+fn execute_capture(
+    consumer: Consumer,
+    options: &ChangeCaptureOptions,
+    material: PreparedCaptureMaterial,
+    plan: ChangeOperationPlanV1,
+    existing: bool,
+    anchor: Option<crate::session::append_progress::consumer::CaptureAnchor>,
+) -> Result<serde_json::Value> {
+    let repo = crate::git::git_worktree_root(options.capture.repo())?;
+    let plan_path = operation_plan_path(consumer.store_dir(), &plan.operation_id);
     consumer.validate()?;
     let current = prepare_capture_material(&repo, &options.capture)?;
     if current.fingerprint != material.fingerprint || current.artifact != material.artifact {
@@ -109,6 +129,7 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
         &plan.events,
         &[plan_path, artifact],
         &barriers,
+        anchor,
     )?;
     let event_store = crate::session::EventStore::open(&store);
     let batch = event_store.begin_current_product_batch()?;
@@ -269,29 +290,13 @@ fn build_plan(
     let fingerprint = &material.fingerprint;
     let writer = writer_from_options(options.capture.repo(), options.capture.actor_id());
     let change_id = crate::model::derive_change_id(descriptor)?;
-    let proposal = capture_proposal_payload(
-        fingerprint,
-        &material.artifact,
-        &options.capture,
-        crate::session::fingerprint::engagement_id_from_root(&fingerprint.revision_id),
-    );
-    let subject = TargetRef::Review(ReviewTargetRef::Revision {
-        revision_id: fingerprint.revision_id.clone(),
-    });
-    let mut event = ShoreEvent::new(
-        EventType::WorkObjectProposed,
-        WorkObjectProposedPayload::idempotency_key(&subject)?,
-        EventTarget::for_generative_move(
-            JournalId::new("journal:default"),
-            EngagementType::Review,
-            subject,
-            None,
-        )?,
+    let event = capture_proposal(
+        options,
+        material,
         writer.clone(),
-        proposal,
         occurred_at.clone(),
+        signing,
     )?;
-    sign_event_if_requested(&mut event, signing)?;
     let events = vec![
         event,
         operation_event(
@@ -330,6 +335,40 @@ fn build_plan(
         graph_preconditions: Vec::new(),
         events,
     })
+}
+
+fn capture_proposal(
+    options: &ChangeCaptureOptions,
+    material: &PreparedCaptureMaterial,
+    writer: Writer,
+    occurred_at: String,
+    signing: &EventSigningOptions,
+) -> Result<ShoreEvent> {
+    let fingerprint = &material.fingerprint;
+    let proposal = capture_proposal_payload(
+        fingerprint,
+        &material.artifact,
+        &options.capture,
+        crate::session::fingerprint::engagement_id_from_root(&fingerprint.revision_id),
+    );
+    let subject = TargetRef::Review(ReviewTargetRef::Revision {
+        revision_id: fingerprint.revision_id.clone(),
+    });
+    let mut event = ShoreEvent::new(
+        EventType::WorkObjectProposed,
+        WorkObjectProposedPayload::idempotency_key(&subject)?,
+        EventTarget::for_generative_move(
+            JournalId::new("journal:default"),
+            EngagementType::Review,
+            subject,
+            None,
+        )?,
+        writer,
+        proposal,
+        occurred_at,
+    )?;
+    sign_event_if_requested(&mut event, signing)?;
+    Ok(event)
 }
 
 fn validate_retained_plan(

@@ -1146,6 +1146,100 @@ pub(in crate::session::append_progress) fn admit(
     Ok(())
 }
 
+/// Constant-size replacement proof under the existing publication lock. No
+/// history census, derived repair or obligation settlement occurs here.
+#[cfg(target_os = "macos")]
+pub(in crate::session::append_progress) fn validate_capture_prefix(
+    root: &NativeRootHandle,
+    guard: &StoreAuthorityLock,
+    request: &str,
+    actor: &str,
+    anchor: &super::super::consumer::CaptureAnchor,
+    operation: &str,
+    events: &[ShoreEvent],
+) -> Result<()> {
+    if events.len() != 3 || !hash64(&anchor.prefix) {
+        return Err(fail("invalid replacement plan boundary"));
+    }
+    let session = Session::new(root, guard, request, actor)?;
+    let mut expected_head =
+        i64::try_from(anchor.head).map_err(|_| fail("replacement head overflow"))?;
+    let mut prefix = anchor.prefix.clone();
+    let mut missing = false;
+    let mut expected_next = None;
+    let mut state = None;
+    for event in events {
+        let prepared = prepare(event.clone())?;
+        let attempt = sha256_json_hex(
+            &json!({"domain":"pointbreak.change-create-progress-attempt.v1",
+            "operationId":operation,"eventKey":event.idempotency_key}),
+        )?;
+        let snapshot = session.read(Some(&event.idempotency_key), Some(&attempt))?;
+        if snapshot.state.binding.epoch != anchor.epoch {
+            return Err(fail("replacement enrollment epoch changed"));
+        }
+        let expected = Receipt {
+            sequence: expected_head
+                .checked_add(1)
+                .ok_or_else(|| fail("replacement head overflow"))?,
+            key: event.idempotency_key.clone(),
+            stored_sha256: sha256_bytes_hex(prepared.bytes()),
+            stored_length: i64::try_from(prepared.bytes().len())
+                .map_err(|_| fail("replacement byte length"))?,
+            original_attempt: attempt,
+        };
+        match &snapshot.requested {
+            Some(actual) if !missing && actual == &expected => {
+                prefix = sha256_bytes_hex(&canonical_json_bytes(&json!({
+                    "domain":"pointbreak.append-progress-prefix.v1", "previousPrefixSha256":prefix,
+                    "head":expected.sequence, "receipt":expected,
+                }))?);
+                expected_head = expected.sequence;
+            }
+            Some(_) => {
+                return Err(fail(
+                    "replacement requires a new proposal and its own contiguous exact receipts; use a new captured state",
+                ));
+            }
+            None => {
+                if !missing {
+                    expected_next = Some(expected);
+                }
+                missing = true;
+            }
+        }
+        state = Some(snapshot.state);
+    }
+    let state = state.ok_or_else(|| fail("empty replacement"))?;
+    // Exact completed retries may outlive later completed work, but never settle
+    // an unrelated pending obligation as an incidental duplicate append.
+    if !missing {
+        if !state.phase.completed() {
+            return Err(fail(
+                "foreign pending obligation; finish its original operation before retry",
+            ));
+        }
+        return Ok(());
+    }
+    if state.head != expected_head || state.prefix != prefix {
+        return Err(fail(
+            "replacement graph boundary changed after planning; intervening append prevents this incomplete operation from resuming",
+        ));
+    }
+    if !state.phase.completed() {
+        let original = state.obligation()?;
+        if Some(original.receipt()) != expected_next
+            || original.previous_head != expected_head
+            || original.previous_prefix != prefix
+        {
+            return Err(fail(
+                "replacement has a foreign pending obligation; retry its original operation",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::session::append_progress) fn reconcile(
     root: &NativeRootHandle,
     guard: &StoreAuthorityLock,

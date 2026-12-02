@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 
 use super::*;
 
-fn fixture(parent: &Path, profile: &str) -> (PathBuf, PathBuf, PathBuf) {
+pub(super) fn fixture(parent: &Path, profile: &str) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::create_dir(parent).unwrap();
     let repo = parent.join("repo");
     let home = parent.join("home");
@@ -43,21 +43,21 @@ fn fixture(parent: &Path, profile: &str) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::write(repo.join("actual.txt"), b"real source capture\n").unwrap();
     (repo, home, key)
 }
-fn assigned_parent() -> PathBuf {
+pub(super) fn assigned_parent() -> PathBuf {
     let parent = PathBuf::from(std::env::var_os("POINTBREAK_CONSUMER_FIXTURE").unwrap());
     assert!(parent.is_absolute() && parent.is_dir());
     assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
     parent
 }
 
-struct SteppedCapture {
+pub(super) struct SteppedCapture {
     child: Child,
     input: ChildStdin,
     steps: Receiver<Value>,
     stderr: JoinHandle<Vec<u8>>,
 }
 impl SteppedCapture {
-    fn start(parent: &Path, home: &Path, profile: &str, args: &[String]) -> Self {
+    pub(super) fn start(parent: &Path, home: &Path, profile: &str, args: &[String]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_pointbreak"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -100,7 +100,7 @@ impl SteppedCapture {
             stderr,
         }
     }
-    fn step(&mut self, record: usize, stopped: bool) {
+    pub(super) fn step(&mut self, record: usize, stopped: bool) {
         let value = self
             .steps
             .recv_timeout(Duration::from_secs(20))
@@ -114,10 +114,10 @@ impl SteppedCapture {
             "A must remain alive"
         );
     }
-    fn proceed(&mut self) {
+    pub(super) fn proceed(&mut self) {
         self.input.write_all(b"\n").unwrap();
     }
-    fn finish(mut self, parent: &Path) -> Output {
+    pub(super) fn finish(mut self, parent: &Path) -> Output {
         drop(self.input);
         let deadline = Instant::now() + Duration::from_secs(90);
         while self.child.try_wait().unwrap().is_none() {
@@ -137,7 +137,7 @@ impl SteppedCapture {
 
 // This is a test counter context, not a qualification execution identity.
 #[cfg(feature = "longitudinal-counting")]
-fn counted(mut args: Vec<String>, receipt: &Path) -> Vec<String> {
+pub(super) fn counted(mut args: Vec<String>, receipt: &Path) -> Vec<String> {
     use base64::Engine as _;
     let request = serde_json::json!({"runIdentity":"1".repeat(64),"receiptPath":receipt,
         "context":{"rootIdentity":"2".repeat(64),"operation":"C5_CAPTURE","phase":"cold",
@@ -152,18 +152,19 @@ fn counted(mut args: Vec<String>, receipt: &Path) -> Vec<String> {
     args
 }
 #[cfg(feature = "longitudinal-counting")]
-fn no_history_work(path: &Path) {
+pub(super) fn no_history_work(path: &Path, existing_carriers: u64) {
     let receipt: pointbreak::bench_support::longitudinal::LongitudinalCounterReceiptV1 =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     receipt.validate().unwrap();
     assert!(receipt.success);
     let c = receipt.counters;
+    // Duplicate publication validates the existing carrier addressed by its exact key.
+    assert_eq!(c.event_decodes, existing_carriers);
     for (name, value) in [
         ("directory entries", c.directory_entries_walked),
         ("identity rows", c.authority_identity_rows_scanned),
         ("journal inspections", c.strict_journal_inspections),
         ("history fallbacks", c.full_history_fallbacks),
-        ("event decodes", c.event_decodes),
         ("event folds", c.event_folds),
         ("history sort", c.chronological_sort_items),
         ("projection rebuild", c.projection_rebuilds),
@@ -283,8 +284,8 @@ fn owned_batch_interleaves_real_writers_without_history_work() {
         assert_eq!(retried["revision"], captured["revision"]);
         assert_eq!(files(&store.join("events")), carriers);
         assert_eq!(std::fs::read(plan_path).unwrap(), original_plan);
-        no_history_work(&case.join("a-counts.json"));
-        no_history_work(&case.join("b-counts.json"));
+        no_history_work(&case.join("a-counts.json"), 0);
+        no_history_work(&case.join("b-counts.json"), 0);
     }
 }
 

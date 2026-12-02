@@ -547,7 +547,7 @@ pub(super) fn run_owned_mutation(
     match args.command {
         ChangeCommand::Create(args) => run_create(args, stdout, stderr),
         ChangeCommand::Capture(args) => run_change_capture_mode(args, stdout, stderr, true),
-        _ => Err("private owner admits only change create or initial capture".into()),
+        _ => Err("private owner admits only change create or capture".into()),
     }
 }
 
@@ -709,12 +709,6 @@ fn run_change_capture_mode(
     stderr: &mut dyn Write,
     owned: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if owned && args.initial_nonce.is_none() {
-        return Err(
-            "owned capture currently requires --initial-nonce; advancing capture is unsupported"
-                .into(),
-        );
-    }
     if args.predecessor.len() != args.predecessor_artifact_hash.len() {
         return Err("each --predecessor requires one --predecessor-artifact-hash".into());
     }

@@ -293,7 +293,7 @@ assigned and retained by the operator through `POINTBREAK_NATIVE_ENTRY_ROOT` and
 suite nor `just test-full` runs the ignored roundtrip; passing either suite does not establish
 native enrollment qualification.
 
-### Private Change-create consumer development
+### Private Change creation and capture on macOS
 
 The macOS-only `__owned-change-v1 <enrollment-request-hex> <mode> change create ...`
 entry selects a disposable whole-command owner before the real CLI parser and signing
@@ -301,7 +301,18 @@ handler. Modes are `enroll-empty`, `resume`, and the diagnostic
 `resume-cut-after-presence` (exit79 after the durable presence proof and SQL-owner finish,
 before settlement). Only an explicitly assigned disposable clone-local repository is
 admitted by this development workflow. The same request and Change operation ID must
-survive retry. Public enrollment and other Change mutations remain closed.
+survive retry.
+
+After initial capture, explicitly rebuild the enrolled projection and request
+`{"review_cursor":{"changeId":"…","revisionId":"…"}}` through `__owned-data-v1`.
+Pass the returned `reviewCursor.token` to the private `change capture` handler with
+`--cursor <token> --advance replace`, a fresh operation ID and the signing key.
+This replaces one exact current Revision in the same Change with a newly proposed Revision.
+A retry requires the original source, options, operation ID and signer. The frozen plan
+binds its three signed events to the progress position at admission. An intervening
+writer prevents an incomplete replacement from continuing. A finished replacement can
+be retried after later writes have settled. Rebuild explicitly to read the new current
+Revision. Existing observations remain addressable on their original Revision.
 
 The private stderr `private-change-ack:` diagnostic reports the actual authority outcome,
 append settlement and derived availability. The public Change operation receipt is unchanged.
@@ -315,7 +326,7 @@ original-plan retry, interruption/settlement, absent projection, off mode and st
 These controls do not replace default/full-suite, Windows, Inspector or final qualification.
 
 The private `resume-step-events` mode uses the same whole-process owner and real
-create/initial-capture handler. After each record releases its complete event admission,
+create or capture handler. After each record releases its complete event admission,
 it emits `private-change-step:` on stderr and waits at most 30 seconds for one newline
 on stdin. The actual batch remains alive; an error marks the command stopped before its
 step. This explicit diagnostic never grants ownership to an embedding host.

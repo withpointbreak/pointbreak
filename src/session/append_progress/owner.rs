@@ -115,6 +115,25 @@ pub(in crate::session) fn data_selected() -> bool {
     DATA_COMMAND.with(Cell::get)
 }
 
+/// A serial read phase of the already-owned Change command. No new process
+/// authority is minted, and no native or clone owner may overlap this phase.
+#[cfg(target_os = "macos")]
+pub(super) fn with_change_data_phase<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+    require_quiescent()?;
+    if !super::consumer::selected() || data_selected() {
+        return Err(ShoreError::Message("invalid Change data phase".into()));
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DATA_COMMAND.with(|active| active.set(false));
+        }
+    }
+    DATA_COMMAND.with(|active| active.set(true));
+    let _reset = Reset;
+    run()
+}
+
 /// Private raw-root foundation input. Constructing it grants no native authority.
 #[doc(hidden)]
 pub struct OwnedProcessBootstrap {

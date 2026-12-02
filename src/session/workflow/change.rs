@@ -482,6 +482,7 @@ pub fn create_change(options: ChangeCreateOptions) -> Result<ChangeOperationRece
             &plan.events,
             &[plan_path],
             &barriers,
+            None,
         )?;
         let event_store = crate::session::EventStore::open(&store);
         let batch = event_store.begin_current_product_batch()?;

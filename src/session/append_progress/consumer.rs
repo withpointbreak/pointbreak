@@ -94,11 +94,11 @@ impl Drop for OwnedChangeCommand {
     }
 }
 
-/// Select one private Change create/initial-capture command before parsing, tracing or workers.
+/// Select one private Change create/capture command before parsing, tracing or workers.
 ///
 /// # Safety
 /// The caller owns the entire disposable process and must run only the audited
-/// Change create/initial-capture parser/handler while this value lives. No embedding host,
+/// Change create/capture parser/handler while this value lives. No embedding host,
 /// sibling operation or background worker may need continued execution. The
 /// terminal callback must exit immediately without unwinding. Arguments or
 /// environment alone never grant this authority.
@@ -190,6 +190,41 @@ impl Drop for BindingScope {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::session) struct CaptureAnchor {
+    pub epoch: String,
+    pub head: u64,
+    pub prefix: String,
+}
+
+/// Read before opening any mutation/clone guard. Returned values contain no
+/// native owner; the new authority admission must validate the detached anchor.
+pub(in crate::session) fn capture_anchor(
+    repo: &Path,
+    actor: &str,
+    cursor: &str,
+) -> Result<CaptureAnchor> {
+    let decoded = crate::session::ReviewCursorV1::decode_token(cursor)?;
+    let request = COMMAND
+        .with(|slot| slot.borrow().as_ref().map(|s| s.request.clone()))
+        .ok_or_else(|| refuse("missing command"))?;
+    owner::with_change_data_phase(|| {
+        let _work = super::enter_data_work(
+            super::AuditLimits::default(),
+            std::sync::Arc::new(AtomicBool::new(false)),
+        )?;
+        let context = super::ReadContext::begin(repo, &request, actor)?;
+        let (_, anchor) = super::data::current_cursor(
+            &context,
+            &decoded.change_id,
+            Some(&decoded.revision.revision_id),
+            Some(cursor),
+        )?;
+        Ok(anchor)
+    })
+}
+
 pub(in crate::session) struct Consumer {
     _binding: BindingScope,
     authority: StoreAuthorityLock,
@@ -256,6 +291,24 @@ impl Consumer {
         }
         consumer.validate()?;
         Ok(consumer)
+    }
+    pub(in crate::session) fn validate_capture(
+        &self,
+        anchor: &CaptureAnchor,
+        operation: &str,
+        events: &[ShoreEvent],
+    ) -> Result<()> {
+        self.validate()?;
+        c4::validate_capture_prefix(
+            &self.root,
+            &self.authority,
+            &self.request,
+            &self.actor,
+            anchor,
+            operation,
+            events,
+        )?;
+        self.validate()
     }
     fn open(
         repo: &Path,
@@ -420,6 +473,7 @@ impl Consumer {
         events: &[ShoreEvent],
         files: &[PathBuf],
         barriers: &[PathBuf],
+        capture_anchor: Option<CaptureAnchor>,
     ) -> Result<()> {
         let frozen = files
             .iter()
@@ -451,6 +505,7 @@ impl Consumer {
             profile: self.profile,
             operation: operation.to_owned(),
             events: events.to_vec(),
+            capture_anchor,
             binding: self.immutable_binding()?,
             files: frozen,
             barriers,
@@ -574,6 +629,7 @@ pub(in crate::session) struct PreparedOperation {
     profile: DerivedAccessProfile,
     operation: String,
     events: Vec<ShoreEvent>,
+    capture_anchor: Option<CaptureAnchor>,
     binding: ImmutableBinding,
     files: Vec<(PathBuf, FrozenFile)>,
     barriers: Vec<(PathBuf, bool, PhysicalFileIdentity)>,
@@ -654,6 +710,9 @@ pub(in crate::session) fn record_prepared(
             return Err(refuse(
                 "prepared operation physical or enrollment binding changed",
             ));
+        }
+        if let Some(anchor) = &operation.capture_anchor {
+            scope.validate_capture(anchor, &operation.operation, &operation.events)?;
         }
         // Check parent objects before reading any frozen payload, then retain
         // these freshly admitted handles through their durability barriers.

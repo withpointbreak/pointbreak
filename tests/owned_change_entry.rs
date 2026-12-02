@@ -10,6 +10,10 @@ use serde_json::Value;
 #[path = "support/c5_owned_batch.rs"]
 mod c5_owned_batch;
 
+#[cfg(feature = "longitudinal-counting")]
+#[path = "support/enrolled_replacement.rs"]
+mod enrolled_replacement;
+
 #[path = "support/owned_inspector_controls.rs"]
 mod inspector_controls;
 

@@ -1,0 +1,299 @@
+//! Real enrolled commands on an operator-assigned, disposable macOS repository.
+use serde_json::json;
+
+use super::c5_owned_batch::{SteppedCapture, assigned_parent, counted, fixture, no_history_work};
+use super::*;
+
+const PROFILE: &str = "sqlite-wal-bodyless-v1";
+const NEW_LINE: &str = "replacement B includes checksum verification\n";
+
+fn save(path: PathBuf, value: &Value) {
+    std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+fn read_cursor(home: &Path, repo: &Path, a: &Value) -> String {
+    success(&invoke_data(home, data_request(repo, "rebuild")));
+    let mut req = data_request(repo, "read_changes");
+    req["operation"] = json!({"review_cursor":{"changeId":a["changeId"],"revisionId":a["revision"]["revisionId"]}});
+    let cursor = success(&invoke_data(home, req));
+    cursor["reviewCursor"]["token"].as_str().unwrap().to_owned()
+}
+
+fn replace_args(repo: &Path, key: &Path, op: &str, cursor: &str) -> Vec<String> {
+    vec![
+        "change".into(),
+        "capture".into(),
+        "--repo".into(),
+        repo.display().to_string(),
+        "--operation-id".into(),
+        format!("change-operation:{op}"),
+        "--cursor".into(),
+        cursor.into(),
+        "--advance".into(),
+        "replace".into(),
+        "--include-untracked".into(),
+        "--summary".into(),
+        "replacement B".into(),
+        "--sign-key".into(),
+        key.display().to_string(),
+        "--format".into(),
+        "json".into(),
+    ]
+}
+
+fn capture_a(repo: &Path, key: &Path, home: &Path) -> Value {
+    success(&invoke(
+        home,
+        PROFILE,
+        &owned(
+            "resume",
+            &capture_args(repo, key, "original-a", &"71".repeat(32)),
+        ),
+    ))
+}
+
+fn observe_a(case: &Path, home: &Path, store: &Path, a: &Value) -> Value {
+    use sha2::{Digest as _, Sha256};
+    save(case.join("capture-a.json"), a);
+    let library = PathBuf::from(std::env::var_os("POINTBREAK_CONSUMER_LIBTEST").unwrap());
+    assert_eq!(
+        format!("{:x}", Sha256::digest(std::fs::read(&library).unwrap())),
+        std::env::var("POINTBREAK_CONSUMER_LIBTEST_SHA256").unwrap()
+    );
+    let signed = Command::new(library)
+        .env_clear()
+        .env("HOME", home)
+        .env("POINTBREAK_CONSUMER_FIXTURE", case)
+        .args([
+            "--exact",
+            "session::append_progress::inspector_fixture::sign_captured_observation",
+            "--ignored",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        signed.status.success()
+            && String::from_utf8_lossy(&signed.stdout).contains("1 passed; 0 failed"),
+        "{signed:?}"
+    );
+    let event: Value =
+        serde_json::from_slice(&std::fs::read(case.join("observation.json")).unwrap()).unwrap();
+    assert_eq!(
+        event["payload"]["target"]["revisionId"],
+        a["revision"]["revisionId"]
+    );
+    let receipt = success(&invoke_private_json(
+        home,
+        "__owned-append-v1",
+        json!({
+            "version":1,"root":store,"requestId":"1".repeat(64),"enrollmentActor":"actor:consumer-test",
+            "operation":{"kind":"append","attemptId":"e".repeat(64),"event":event}
+        }),
+    ));
+    assert_eq!(receipt["finalized"], true);
+    assert_eq!(receipt["outcome"], "created");
+    save(case.join("observation-receipt.json"), &receipt);
+    event
+}
+
+#[test]
+#[ignore = "requires an assigned empty macOS fixture and exact feature-enabled binaries"]
+fn interrupted_retry_preserves_signed_events_and_exact_evidence() {
+    let parent = assigned_parent();
+    let case = parent.join("subject");
+    let (repo, home, key) = fixture(&case, PROFILE);
+    let store = repo.join(".git/pointbreak");
+    let a = capture_a(&repo, &key, &home);
+    let event = observe_a(&case, &home, &store, &a);
+    let cursor = read_cursor(&home, &repo, &a);
+    let before = files(&store.join("events"));
+    std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
+    let cmd = replace_args(&repo, &key, "replace-b", &cursor);
+    let cut = invoke(&home, PROFILE, &owned("resume-cut-after-presence", &cmd));
+    assert_eq!(cut.status.code(), Some(79), "{cut:?}");
+    let partial = files(&store.join("events"));
+    assert_eq!(partial.len(), before.len() + 1);
+    let pending = capture_ledger_snapshot(&store, &case, "after-cut");
+    assert_eq!(pending["phase"], "PROVED_PRESENT");
+    let plans = files(&store.join("operations"));
+    let wrapped: Value = plans
+        .values()
+        .map(|v| serde_json::from_slice::<Value>(v).unwrap())
+        .find(|p| p["schema"] == "pointbreak.owned-replacement-plan.v1")
+        .unwrap();
+    let frozen = wrapped["plan"]["events"].as_array().unwrap();
+    assert_eq!(frozen.len(), 3);
+    assert!(frozen.iter().all(|e| e["signature"].is_object()));
+    std::fs::write(
+        repo.join("actual.txt"),
+        "source moved during interrupted operation\n",
+    )
+    .unwrap();
+    let changed = invoke(&home, PROFILE, &owned("resume", &cmd));
+    assert!(
+        !changed.status.success() && String::from_utf8_lossy(&changed.stderr).contains("source"),
+        "{changed:?}"
+    );
+    assert_eq!(
+        capture_ledger_snapshot(&store, &case, "after-refusal"),
+        pending
+    );
+    assert_eq!(files(&store.join("events")), partial);
+    std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
+    let counts = case.join("retry-counts.json");
+    let b = success(&invoke(
+        &home,
+        PROFILE,
+        &owned("resume", &counted(cmd.clone(), &counts)),
+    ));
+    no_history_work(&counts, 1);
+    assert_eq!(b["complete"], true);
+    assert_eq!(b["changeId"], a["changeId"]);
+    assert_ne!(b["revision"]["revisionId"], a["revision"]["revisionId"]);
+    assert_ne!(
+        b["revision"]["objectArtifactContentHash"],
+        a["revision"]["objectArtifactContentHash"]
+    );
+    let carriers = files(&store.join("events"));
+    assert_eq!(carriers.len(), before.len() + 3);
+    for (path, bytes) in partial {
+        assert_eq!(carriers.get(&path), Some(&bytes));
+    }
+    let settled = capture_ledger_snapshot(&store, &case, "after-retry");
+    assert_eq!(settled["phase"], "SETTLED_PRESENT");
+    let obligation = &pending["obligation"];
+    let original = &settled["receipts"][obligation["key"].as_str().unwrap()];
+    assert_eq!(original["originalAttempt"], obligation["attemptId"]);
+    assert_eq!(original["storedSha256"], obligation["expectedSha256"]);
+    assert_eq!(original["sequence"], obligation["nextHead"]);
+    let receipts = b["events"].as_array().unwrap();
+    assert_eq!(receipts.len(), 3);
+    for (i, (f, r)) in frozen.iter().zip(receipts).enumerate() {
+        assert!(
+            carriers
+                .values()
+                .any(|bytes| serde_json::from_slice::<Value>(bytes).unwrap() == *f)
+        );
+        assert_eq!(f["idempotencyKey"], r["idempotencyKey"]);
+        assert_eq!(r["outcome"], if i == 0 { "existing" } else { "created" });
+        assert_eq!(r["appendAcknowledgement"]["appendSettlement"], "confirmed");
+        assert_eq!(
+            r["appendAcknowledgement"]["attemptId"],
+            settled["receipts"][r["idempotencyKey"].as_str().unwrap()]["originalAttempt"]
+        );
+    }
+    let repeated = success(&invoke(&home, PROFILE, &owned("resume", &cmd)));
+    assert_eq!(repeated["revision"], b["revision"]);
+    assert!(
+        repeated["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["outcome"] == "existing")
+    );
+    assert_eq!(files(&store.join("events")), carriers);
+    assert_eq!(files(&store.join("operations")), plans);
+    refused_without_effect(&home, &store, data_request(&repo, "read_changes"), "stale");
+    save(case.join("capture-b.json"), &b);
+    let reference = |r: &Value, line: &str| json!({"changeId":r["changeId"],"revisionId":r["revision"]["revisionId"],"objectId":r["revision"]["objectId"],"artifactHash":r["revision"]["objectArtifactContentHash"],"capturedLine":line});
+    save(
+        case.join("replacement.json"),
+        &json!({
+            "A":reference(&a,"real source capture"), "B":reference(&b,NEW_LINE.trim_end()),"filePath":"actual.txt",
+            "evidence":[{"family":"observation","marker":event["payload"]["title"],"id":event["payload"]["observationId"],"recordingEventId":event["eventId"]}]
+        }),
+    );
+}
+
+#[test]
+#[ignore = "requires an assigned empty macOS fixture"]
+fn intervening_writer_invalidates_incomplete_replacement() {
+    let parent = assigned_parent();
+    let case = parent.join("race");
+    let (repo, home, key) = fixture(&case, PROFILE);
+    let store = repo.join(".git/pointbreak");
+    let a = capture_a(&repo, &key, &home);
+    let cursor = read_cursor(&home, &repo, &a);
+    std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
+    let b = replace_args(&repo, &key, "interrupted", &cursor);
+    let mut writer = SteppedCapture::start(&case, &home, PROFILE, &b);
+    writer.step(1, false);
+    std::fs::write(repo.join("actual.txt"), "independent competing capture C\n").unwrap();
+    let c = success(&invoke(
+        &home,
+        PROFILE,
+        &owned(
+            "resume",
+            &capture_args(&repo, &key, "competing-c", &"71".repeat(32)),
+        ),
+    ));
+    assert_eq!(c["complete"], true);
+    assert_eq!(c["changeId"], a["changeId"]);
+    std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
+    let immutable = files(&store.join("events"));
+    writer.proceed();
+    let stopped = writer.finish(&case);
+    assert!(
+        !stopped.status.success()
+            && String::from_utf8_lossy(&stopped.stderr).contains("boundary changed"),
+        "{stopped:?}"
+    );
+    let retry = invoke(&home, PROFILE, &owned("resume", &b));
+    assert!(
+        !retry.status.success()
+            && String::from_utf8_lossy(&retry.stderr).contains("boundary changed"),
+        "{retry:?}"
+    );
+    success(&invoke_data(&home, data_request(&repo, "rebuild")));
+    let plans = files(&store.join("operations"));
+    let stale = invoke(
+        &home,
+        PROFILE,
+        &owned("resume", &replace_args(&repo, &key, "stale", &cursor)),
+    );
+    assert!(!stale.status.success(), "{stale:?}");
+    assert_eq!(files(&store.join("events")), immutable);
+    assert_eq!(files(&store.join("operations")), plans);
+}
+
+#[test]
+#[ignore = "requires an assigned empty macOS fixture"]
+fn completed_retry_distinguishes_later_work_from_pending_work() {
+    let parent = assigned_parent();
+    let case = parent.join("completed");
+    let (repo, home, key) = fixture(&case, PROFILE);
+    let store = repo.join(".git/pointbreak");
+    let a = capture_a(&repo, &key, &home);
+    let cursor = read_cursor(&home, &repo, &a);
+    std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
+    let b = replace_args(&repo, &key, "finished", &cursor);
+    let first = success(&invoke(&home, PROFILE, &owned("resume", &b)));
+    assert_eq!(first["complete"], true);
+
+    let other = args(&repo, &key, "foreign-obligation", &"74".repeat(32));
+    let cut = invoke(&home, PROFILE, &owned("resume-cut-after-presence", &other));
+    assert_eq!(cut.status.code(), Some(79), "{cut:?}");
+    let before = capture_ledger_snapshot(&store, &case, "foreign-pending");
+    let refused = invoke(&home, PROFILE, &owned("resume", &b));
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("foreign pending"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        before,
+        capture_ledger_snapshot(&store, &case, "foreign-still-pending")
+    );
+    success(&invoke(&home, PROFILE, &owned("resume", &other)));
+    let immutable = files(&store.join("events"));
+    let later = success(&invoke(&home, PROFILE, &owned("resume", &b)));
+    assert_eq!(first["revision"], later["revision"]);
+    assert!(
+        later["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["outcome"] == "existing")
+    );
+    assert_eq!(files(&store.join("events")), immutable);
+}

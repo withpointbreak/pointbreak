@@ -213,7 +213,7 @@ fn dispatch_owned_change(
     pointbreak::git::validate_backend_selector()?;
     match cli.command {
         Command::Change(args) => change::run_owned_mutation(args, stdout, stderr),
-        _ => Err("private owner admits only change create or initial capture".into()),
+        _ => Err("private owner admits only change create or capture".into()),
     }
 }
 
