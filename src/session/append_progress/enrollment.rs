@@ -965,16 +965,18 @@ impl<'a> RetainedEvidence<'a> {
     }
 
     #[cfg(windows)]
-    pub(super) fn verify_suffix(
+    pub(super) fn metered_journal_check(
         &self,
         stamp: &crate::session::store::backend::JournalChangeStamp,
-        interval: &crate::session::store::backend::ntfs_journal::fixed_target::VerifiedInterval,
+        interval: Option<
+            &crate::session::store::backend::ntfs_journal::fixed_target::VerifiedInterval,
+        >,
     ) -> Result<crate::session::store::backend::JournalChangeCheck> {
         self.validate_live()?;
         self.journal.borrow().verify_read(
             self.events_handle()?,
             stamp,
-            Some(interval),
+            interval,
             &super::audit::JournalWork,
         )
     }
@@ -986,19 +988,6 @@ impl<'a> RetainedEvidence<'a> {
         self.validate_live()?;
         #[cfg(windows)]
         {
-            if matches!(
-                self.target,
-                SqlTarget::CompletedLedger
-                    | SqlTarget::PublishedProjection(_)
-                    | SqlTarget::StagingProjection { .. }
-            ) {
-                return self.journal.borrow().verify_read(
-                    self.events_handle()?,
-                    before,
-                    None,
-                    &super::audit::JournalWork,
-                );
-            }
             self.journal
                 .borrow_mut()
                 .changes_since(self.events_handle()?, before)

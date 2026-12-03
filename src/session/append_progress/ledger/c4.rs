@@ -496,27 +496,67 @@ fn load(db: &Connection, inputs: &InitialInputs, command: &Command) -> Result<Sn
         attempt_exists,
     })
 }
+enum CompletedHistory<'a> {
+    Existing(&'a ProgressHistory),
+    #[cfg(windows)]
+    Recover,
+}
+impl CompletedHistory<'_> {
+    fn for_snapshot(
+        &self,
+        evidence: &RetainedEvidence<'_>,
+        fence: &ProgressReadFence,
+    ) -> Result<ProgressHistory> {
+        match self {
+            Self::Existing(history) => {
+                let _ = (evidence, fence);
+                Ok((*history).clone())
+            }
+            #[cfg(windows)]
+            Self::Recover => ProgressHistory::acquire(evidence, fence),
+        }
+    }
+
+    /// Request-local entry/finish anchors never inherit historical coverage.
+    fn check_local(
+        &self,
+        evidence: &RetainedEvidence<'_>,
+        anchor: &JournalChangeStamp,
+    ) -> Result<()> {
+        #[cfg(windows)]
+        if match self {
+            Self::Recover => true,
+            Self::Existing(history) => history.has_interval(),
+        } {
+            return accept_check(anchor, &evidence.metered_journal_check(anchor, None)?);
+        }
+        accept_check(anchor, &evidence.journal_check(anchor)?)
+    }
+}
+
 /// Completed observation only: the native reader owns an explicit transaction.
 /// This deliberately does not call execute(), reconcile(), or any writer path.
 pub(in crate::session::append_progress) fn observe_completed(
     evidence: RetainedEvidence<'_>,
     history: &ProgressHistory,
 ) -> Result<ProgressReadFence> {
-    completed_scope(evidence, |_, _| Ok(history.clone()), |_, _, _| Ok(()))
-        .map(|(fence, (), _)| fence)
+    completed_scope(evidence, CompletedHistory::Existing(history), |_, _, _| {
+        Ok(())
+    })
+    .map(|(fence, (), _)| fence)
 }
 
 #[cfg(windows)]
 pub(in crate::session::append_progress) fn recover_completed(
     evidence: RetainedEvidence<'_>,
-) -> Result<ProgressHistory> {
-    completed_scope(evidence, ProgressHistory::acquire, |_, _, _| Ok(()))
-        .map(|(_, (), history)| history)
+) -> Result<(ProgressReadFence, ProgressHistory)> {
+    completed_scope(evidence, CompletedHistory::Recover, |_, _, _| Ok(()))
+        .map(|(fence, (), history)| (fence, history))
 }
 
 fn completed_scope<T>(
     evidence: RetainedEvidence<'_>,
-    prepare: impl FnOnce(&RetainedEvidence<'_>, &ProgressReadFence) -> Result<ProgressHistory>,
+    continuity: CompletedHistory<'_>,
     inspect: impl FnOnce(&Connection, &Snapshot, &InitialInputs) -> Result<T>,
 ) -> Result<(ProgressReadFence, T, ProgressHistory)> {
     evidence.validate_live()?;
@@ -526,7 +566,9 @@ fn completed_scope<T>(
     let mut owner = NativeSqlOwner::prepare(evidence, ScopeProfile::OrdinaryRead);
     let result = owner.open_native(&permit).and_then(|()| {
         owner.with_connection(&permit, |db, context| {
-            context.gate(db, &anchor)?;
+            context.evidence.validate_live()?;
+            continuity.check_local(&context.evidence, &anchor)?;
+            context.visit_roles(db)?;
             let snapshot = load(
                 db,
                 context.evidence.inputs(),
@@ -554,7 +596,7 @@ fn completed_scope<T>(
                 state.native.clone(),
                 state_sha256,
             )?;
-            let history = prepare(&context.evidence, &fence)?;
+            let history = continuity.for_snapshot(&context.evidence, &fence)?;
             context.progress_gate(db, &history, &fence)?;
             let inspected = inspect(db, &snapshot, context.evidence.inputs())?;
             context.progress_gate(db, &history, &fence)?;
@@ -567,7 +609,7 @@ fn completed_scope<T>(
     drop(reserve);
     let finished = finished?;
     finished.evidence().validate_live()?;
-    accept_check(&anchor, &finished.evidence().journal_check(&anchor)?)?;
+    continuity.check_local(finished.evidence(), &anchor)?;
     let (fence, inspected, history) = result?;
     history.check(finished.evidence(), &fence)?;
     Ok((fence, inspected, history))

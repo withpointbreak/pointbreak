@@ -121,6 +121,11 @@ pub(super) struct ProgressHistory {
 }
 impl ProgressHistory {
     #[cfg(windows)]
+    pub(super) fn has_interval(&self) -> bool {
+        self.proof.is_some()
+    }
+
+    #[cfg(windows)]
     pub(super) fn acquire(
         evidence: &RetainedEvidence<'_>,
         fence: &ProgressReadFence,
@@ -141,7 +146,7 @@ impl ProgressHistory {
         {
             return super::ledger::accept_check(
                 fence.native_stamp(),
-                &evidence.verify_suffix(fence.native_stamp(), &proof.1)?,
+                &evidence.metered_journal_check(fence.native_stamp(), Some(&proof.1))?,
             );
         }
         super::ledger::accept_check(
@@ -205,10 +210,11 @@ impl ReadContext {
     pub(in crate::session) fn recover_history(
         &mut self,
         authority: &crate::session::store::authority_lock::StoreAuthorityLock,
-    ) -> Result<()> {
+    ) -> Result<ProgressReadFence> {
         let evidence = RetainedEvidence::capture_authority_read(self, authority)?;
-        self.history = ledger::c4::recover_completed(evidence)?;
-        Ok(())
+        let (fence, history) = ledger::c4::recover_completed(evidence)?;
+        self.history = history;
+        Ok(fence)
     }
 
     fn admit(repo: &std::path::Path, request: &str, actor: &str) -> Result<Self> {

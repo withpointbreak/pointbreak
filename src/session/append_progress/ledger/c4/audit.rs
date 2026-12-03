@@ -212,7 +212,7 @@ pub(in crate::session) fn completed_rebuild_inputs(
     let evidence = RetainedEvidence::capture_rebuild_read(context, layout, authority, rebuild)?;
     let (fence, (prefix, receipts), _) = completed_scope(
         evidence,
-        |_, _| Ok(context.history.clone()),
+        CompletedHistory::Existing(&context.history),
         |db, snapshot, inputs| {
             read_prefix_inner(db, inputs, snapshot, &snapshot.state.native, true)
         },
