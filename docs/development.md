@@ -314,6 +314,11 @@ writer prevents an incomplete replacement from continuing. A finished replacemen
 be retried after later writes have settled. Rebuild explicitly to read the new current
 Revision. Existing observations remain addressable on their original Revision.
 
+On macOS, use the same exact current cursor with `--advance parallel` to add a new current
+Revision to the Change. The signed plan contains a proposal and a membership assertion.
+An interrupted retry must use the original intent and source. After explicit recovery,
+Inspector offers each current Revision with its own captured artifact and review evidence.
+
 The private stderr `private-change-ack:` diagnostic reports the actual authority outcome,
 append settlement and derived availability. The public Change operation receipt is unchanged.
 No derived token is emitted by this consumer; strict readers, legacy coordinators and

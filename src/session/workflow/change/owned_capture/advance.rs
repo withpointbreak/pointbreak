@@ -1,19 +1,23 @@
-//! Single-predecessor replacement with a signed, immutable admission boundary.
+//! Parallel capture and single-predecessor replacement at a signed admission boundary.
 use super::*;
 use crate::session::append_progress::consumer::{CaptureAnchor, capture_anchor};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ReplacementPlan {
+struct SignedAdvancePlan {
     schema: String,
     plan: ChangeOperationPlanV1,
     anchor: CaptureAnchor,
     signature: crate::crypto::EventSignatureBytes,
 }
 
-fn signature_message(plan: &ChangeOperationPlanV1, anchor: &CaptureAnchor) -> Result<Vec<u8>> {
+fn signature_message(
+    schema: &str,
+    plan: &ChangeOperationPlanV1,
+    anchor: &CaptureAnchor,
+) -> Result<Vec<u8>> {
     crate::canonical_hash::canonical_json_bytes(&serde_json::json!({
-        "domain":"pointbreak.owned-replacement-plan.v1", "plan":plan, "anchor":anchor,
+        "domain":schema, "plan":plan, "anchor":anchor,
     }))
 }
 
@@ -26,20 +30,42 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
         additional_predecessors,
     } = &options.transition
     else {
-        return Err(invalid_input("replacement transition required"));
+        return Err(invalid_input("capture advance required"));
     };
-    if *advance != ChangeAdvanceV1::Replace || !additional_predecessors.is_empty() {
+    if !additional_predecessors.is_empty() {
         return Err(invalid_input(
-            "owned capture supports only one replacement predecessor; parallel and consolidation are unsupported",
+            "owned capture does not support additional predecessors",
         ));
     }
+    let (schema, request_domain) = match advance {
+        ChangeAdvanceV1::Replace => (
+            "pointbreak.owned-replacement-plan.v1",
+            "owned_replace_capture_v1",
+        ),
+        #[cfg(target_os = "macos")]
+        ChangeAdvanceV1::Parallel => (
+            "pointbreak.owned-parallel-plan.v1",
+            "owned_parallel_capture_v1",
+        ),
+        #[cfg(windows)]
+        ChangeAdvanceV1::Parallel => {
+            return Err(invalid_input(
+                "Windows owned capture does not support parallel advance",
+            ));
+        }
+    };
     let cursor = crate::session::ReviewCursorV1::decode_token(review_cursor)?;
     if cursor.source_binding != crate::session::ReviewSourceBindingV1::Captured
-        || cursor.selected_current_revisions != vec![cursor.revision.clone()]
+        || !cursor.selected_current_revisions.contains(&cursor.revision)
         || !cursor.blocking_diagnostics.is_empty()
     {
         return Err(invalid_input(
-            "owned replacement requires an exact captured cursor with one current Revision",
+            "owned advance requires an exact captured current Revision",
+        ));
+    }
+    if *advance == ChangeAdvanceV1::Replace && cursor.selected_current_revisions.len() != 1 {
+        return Err(invalid_input(
+            "owned replacement requires one current Revision",
         ));
     }
     let repo = crate::git::git_worktree_root(options.capture.repo())?;
@@ -52,11 +78,11 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
     #[cfg(windows)]
     let store = store
         .canonicalize()
-        .map_err(|error| io_error("resolve replacement store", &store, error))?;
+        .map_err(|error| io_error("resolve capture store", &store, error))?;
     let plan_path = operation_plan_path(&store, &options.operation_id);
     let existing = plan_path
         .try_exists()
-        .map_err(|error| io_error("inspect replacement plan", &plan_path, error))?;
+        .map_err(|error| io_error("inspect advance plan", &plan_path, error))?;
     // This read phase owns no mutation guard. The detached anchor is checked
     // again under preparation's publication lock before any plan/artifact write.
     let admission = if existing {
@@ -76,7 +102,7 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
         writer_from_options(&repo, options.capture.actor_id()),
     )?;
     if consumer.store_dir() != store {
-        return Err(invalid_input("replacement store changed"));
+        return Err(invalid_input("capture store changed"));
     }
     #[cfg(windows)]
     let consumer = consumer.with_preparation_directories(true)?;
@@ -87,42 +113,41 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
         ));
     }
     let request_hash = operation_request_hash(
-        "owned_replace_capture_v1",
+        request_domain,
         &options.operation_id,
         &serde_json::json!({"capture":options.capture.operation_material(),"cursor":review_cursor}),
     )?;
     let retained = if existing {
         let bytes = fs::read(&plan_path)
-            .map_err(|error| io_error("read replacement plan", &plan_path, error))?;
-        let retained: ReplacementPlan = serde_json::from_slice(&bytes)?;
-        if retained.schema != "pointbreak.owned-replacement-plan.v1"
+            .map_err(|error| io_error("read advance plan", &plan_path, error))?;
+        let retained: SignedAdvancePlan = serde_json::from_slice(&bytes)?;
+        if retained.schema != schema
             || retained.plan.operation_id != options.operation_id
             || retained.plan.request_hash != request_hash
         {
             return Err(invalid_input(
-                "replacement operation id was already used with different inputs",
+                "capture operation id was already used with different inputs",
             ));
         }
         validate_signatures(&retained.plan, options.capture.signing())?;
         let signer = options.capture.signing().required_progress_signer()?;
         if crate::crypto::verify_ed25519_strict(
             signer.signer_id(),
-            &signature_message(&retained.plan, &retained.anchor)?,
+            &signature_message(schema, &retained.plan, &retained.anchor)?,
             retained.signature.as_str(),
         )? != crate::crypto::EventVerificationStatus::Valid
         {
-            return Err(invalid_input(
-                "replacement plan admission signature mismatch",
-            ));
+            return Err(invalid_input("advance plan admission signature mismatch"));
         }
         let occurred = retained
             .plan
             .events
             .first()
-            .ok_or_else(|| invalid_input("empty replacement plan"))?
+            .ok_or_else(|| invalid_input("empty advance plan"))?
             .occurred_at
             .clone();
-        let expected = build_replacement(
+        let expected = build_advance_plan(
+            *advance,
             &options,
             &material,
             &cursor,
@@ -137,12 +162,13 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
         }
         if unsigned != expected {
             return Err(invalid_input(
-                "retained replacement source or inputs changed; restore original inputs or use a new operation id",
+                "retained capture source or inputs changed; restore original inputs or use a new operation id",
             ));
         }
         retained
     } else {
-        let plan = build_replacement(
+        let plan = build_advance_plan(
+            *advance,
             &options,
             &material,
             &cursor,
@@ -150,20 +176,20 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
             current_timestamp(),
             options.capture.signing(),
         )?;
-        let anchor = admission.ok_or_else(|| invalid_input("missing replacement admission"))?;
+        let anchor = admission.ok_or_else(|| invalid_input("missing capture admission"))?;
         consumer.validate_capture(&anchor, &options.operation_id, &plan.events)?;
         let signature = options
             .capture
             .signing()
             .required_progress_signer()?
-            .sign_event_message(&signature_message(&plan, &anchor)?)?;
-        let retained = ReplacementPlan {
-            schema: "pointbreak.owned-replacement-plan.v1".into(),
+            .sign_event_message(&signature_message(schema, &plan, &anchor)?)?;
+        let retained = SignedAdvancePlan {
+            schema: schema.into(),
             plan,
             anchor,
             signature,
         };
-        persist_replacement(&plan_path, &retained)?;
+        persist_advance_plan(&plan_path, &retained)?;
         retained
     };
     consumer.validate_capture(
@@ -181,7 +207,8 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
     )
 }
 
-fn build_replacement(
+fn build_advance_plan(
+    advance: ChangeAdvanceV1,
     options: &ChangeCaptureOptions,
     material: &PreparedCaptureMaterial,
     cursor: &crate::session::ReviewCursorV1,
@@ -194,7 +221,7 @@ fn build_replacement(
         material.artifact.content_hash.clone(),
     )?;
     let writer = writer_from_options(options.capture.repo(), options.capture.actor_id());
-    let events = vec![
+    let mut events = vec![
         capture_proposal(
             options,
             material,
@@ -214,7 +241,9 @@ fn build_replacement(
             occurred_at.clone(),
             signing,
         )?,
-        operation_event(
+    ];
+    if advance == ChangeAdvanceV1::Replace {
+        events.push(operation_event(
             &options.operation_id,
             "relation-assertion-0",
             build_revision_relation_asserted(
@@ -226,8 +255,8 @@ fn build_replacement(
             writer,
             occurred_at,
             signing,
-        )?,
-    ];
+        )?);
+    }
     Ok(ChangeOperationPlanV1 {
         schema: CHANGE_OPERATION_SCHEMA_V1.into(),
         operation_id: options.operation_id.clone(),
@@ -242,18 +271,18 @@ fn build_replacement(
     })
 }
 
-fn persist_replacement(path: &Path, plan: &ReplacementPlan) -> Result<()> {
+fn persist_advance_plan(path: &Path, plan: &SignedAdvancePlan) -> Result<()> {
     use crate::storage::{CreateOutcome, Durability, LocalStorage};
     let parent = path
         .parent()
         .ok_or_else(|| invalid_input("missing operation plan directory"))?;
     fs::create_dir_all(parent)
-        .map_err(|error| io_error("create replacement plan directory", parent, error))?;
+        .map_err(|error| io_error("create advance plan directory", parent, error))?;
     let bytes = crate::canonical_hash::canonical_json_bytes(&serde_json::to_value(plan)?)?;
     match LocalStorage::new(parent).create_file_exclusive(path, &bytes, Durability::Durable)? {
         CreateOutcome::Created => Ok(()),
         CreateOutcome::AlreadyExists => Err(invalid_input(
-            "replacement plan already exists; retry the original operation",
+            "advance plan already exists; retry the original operation",
         )),
     }
 }

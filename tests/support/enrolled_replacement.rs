@@ -19,7 +19,7 @@ fn read_cursor(home: &Path, repo: &Path, a: &Value) -> String {
     cursor["reviewCursor"]["token"].as_str().unwrap().to_owned()
 }
 
-fn replace_args(repo: &Path, key: &Path, op: &str, cursor: &str) -> Vec<String> {
+fn advance_args(repo: &Path, key: &Path, op: &str, cursor: &str, intent: &str) -> Vec<String> {
     vec![
         "change".into(),
         "capture".into(),
@@ -30,10 +30,15 @@ fn replace_args(repo: &Path, key: &Path, op: &str, cursor: &str) -> Vec<String> 
         "--cursor".into(),
         cursor.into(),
         "--advance".into(),
-        "replace".into(),
+        intent.into(),
         "--include-untracked".into(),
         "--summary".into(),
-        "replacement B".into(),
+        if intent == "replace" {
+            "replacement B"
+        } else {
+            "parallel B"
+        }
+        .into(),
         "--sign-key".into(),
         key.display().to_string(),
         "--format".into(),
@@ -99,6 +104,21 @@ fn observe_a(case: &Path, home: &Path, store: &Path, a: &Value) -> Value {
 #[test]
 #[ignore = "requires an assigned empty macOS fixture and exact feature-enabled binaries"]
 fn interrupted_retry_preserves_signed_events_and_exact_evidence() {
+    interrupted_retry("replace", "pointbreak.owned-replacement-plan.v1", 3);
+}
+
+#[test]
+#[ignore = "requires an assigned empty macOS fixture and exact feature-enabled binaries"]
+fn interrupted_parallel_retry_preserves_both_revisions_and_signed_evidence() {
+    interrupted_retry("parallel", "pointbreak.owned-parallel-plan.v1", 2);
+}
+
+fn interrupted_retry(intent: &str, schema: &str, event_count: usize) {
+    let line_b = if intent == "parallel" {
+        "parallel B includes independent checksum verification\n"
+    } else {
+        NEW_LINE
+    };
     let parent = assigned_parent();
     let case = parent.join("subject");
     let (repo, home, key) = fixture(&case, PROFILE);
@@ -107,8 +127,9 @@ fn interrupted_retry_preserves_signed_events_and_exact_evidence() {
     let event = observe_a(&case, &home, &store, &a);
     let cursor = read_cursor(&home, &repo, &a);
     let before = files(&store.join("events"));
-    std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
-    let cmd = replace_args(&repo, &key, "replace-b", &cursor);
+    std::fs::write(repo.join("actual.txt"), line_b).unwrap();
+    let op = format!("{intent}-b");
+    let cmd = advance_args(&repo, &key, &op, &cursor, intent);
     let cut = invoke(&home, PROFILE, &owned("resume-cut-after-presence", &cmd));
     assert_eq!(cut.status.code(), Some(79), "{cut:?}");
     let partial = files(&store.join("events"));
@@ -119,11 +140,33 @@ fn interrupted_retry_preserves_signed_events_and_exact_evidence() {
     let wrapped: Value = plans
         .values()
         .map(|v| serde_json::from_slice::<Value>(v).unwrap())
-        .find(|p| p["schema"] == "pointbreak.owned-replacement-plan.v1")
+        .find(|p| p["schema"] == schema)
         .unwrap();
     let frozen = wrapped["plan"]["events"].as_array().unwrap();
-    assert_eq!(frozen.len(), 3);
+    assert_eq!(frozen.len(), event_count);
+    assert_eq!(frozen[0]["eventType"], "t:02");
+    assert_eq!(frozen[1]["eventType"], "t:18");
     assert!(frozen.iter().all(|e| e["signature"].is_object()));
+    let other_intent = if intent == "parallel" {
+        "replace"
+    } else {
+        "parallel"
+    };
+    let mut alternate = cmd.clone();
+    let flag = alternate.iter().position(|arg| arg == "--advance").unwrap();
+    alternate[flag + 1] = other_intent.to_owned();
+    let wrong = invoke(&home, PROFILE, &owned("resume", &alternate));
+    assert!(
+        !wrong.status.success()
+            && String::from_utf8_lossy(&wrong.stderr).contains("different inputs"),
+        "{wrong:?}"
+    );
+    assert_eq!(files(&store.join("events")), partial);
+    assert_eq!(files(&store.join("operations")), plans);
+    assert_eq!(
+        capture_ledger_snapshot(&store, &case, "after-wrong-intent"),
+        pending
+    );
     std::fs::write(
         repo.join("actual.txt"),
         "source moved during interrupted operation\n",
@@ -139,7 +182,7 @@ fn interrupted_retry_preserves_signed_events_and_exact_evidence() {
         pending
     );
     assert_eq!(files(&store.join("events")), partial);
-    std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
+    std::fs::write(repo.join("actual.txt"), line_b).unwrap();
     let counts = case.join("retry-counts.json");
     let b = success(&invoke(
         &home,
@@ -155,7 +198,7 @@ fn interrupted_retry_preserves_signed_events_and_exact_evidence() {
         a["revision"]["objectArtifactContentHash"]
     );
     let carriers = files(&store.join("events"));
-    assert_eq!(carriers.len(), before.len() + 3);
+    assert_eq!(carriers.len(), before.len() + event_count);
     for (path, bytes) in partial {
         assert_eq!(carriers.get(&path), Some(&bytes));
     }
@@ -167,7 +210,7 @@ fn interrupted_retry_preserves_signed_events_and_exact_evidence() {
     assert_eq!(original["storedSha256"], obligation["expectedSha256"]);
     assert_eq!(original["sequence"], obligation["nextHead"]);
     let receipts = b["events"].as_array().unwrap();
-    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts.len(), event_count);
     for (i, (f, r)) in frozen.iter().zip(receipts).enumerate() {
         assert!(
             carriers
@@ -192,14 +235,22 @@ fn interrupted_retry_preserves_signed_events_and_exact_evidence() {
             .all(|r| r["outcome"] == "existing")
     );
     assert_eq!(files(&store.join("events")), carriers);
+    assert_eq!(
+        capture_ledger_snapshot(&store, &case, "after-duplicate"),
+        settled
+    );
     assert_eq!(files(&store.join("operations")), plans);
     refused_without_effect(&home, &store, data_request(&repo, "read_changes"), "stale");
     save(case.join("capture-b.json"), &b);
     let reference = |r: &Value, line: &str| json!({"changeId":r["changeId"],"revisionId":r["revision"]["revisionId"],"objectId":r["revision"]["objectId"],"artifactHash":r["revision"]["objectArtifactContentHash"],"capturedLine":line});
     save(
-        case.join("replacement.json"),
+        case.join(if intent == "parallel" {
+            "parallel.json"
+        } else {
+            "replacement.json"
+        }),
         &json!({
-            "A":reference(&a,"real source capture"), "B":reference(&b,NEW_LINE.trim_end()),"filePath":"actual.txt",
+            "A":reference(&a,"real source capture"), "B":reference(&b,line_b.trim_end()),"filePath":"actual.txt",
             "evidence":[{"family":"observation","marker":event["payload"]["title"],"id":event["payload"]["observationId"],"recordingEventId":event["eventId"]}]
         }),
     );
@@ -208,6 +259,16 @@ fn interrupted_retry_preserves_signed_events_and_exact_evidence() {
 #[test]
 #[ignore = "requires an assigned empty macOS fixture"]
 fn intervening_writer_invalidates_incomplete_replacement() {
+    intervening_writer("replace");
+}
+
+#[test]
+#[ignore = "requires an assigned empty macOS fixture"]
+fn intervening_writer_invalidates_incomplete_parallel_capture() {
+    intervening_writer("parallel");
+}
+
+fn intervening_writer(intent: &str) {
     let parent = assigned_parent();
     let case = parent.join("race");
     let (repo, home, key) = fixture(&case, PROFILE);
@@ -215,7 +276,7 @@ fn intervening_writer_invalidates_incomplete_replacement() {
     let a = capture_a(&repo, &key, &home);
     let cursor = read_cursor(&home, &repo, &a);
     std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
-    let b = replace_args(&repo, &key, "interrupted", &cursor);
+    let b = advance_args(&repo, &key, "interrupted", &cursor, intent);
     let mut writer = SteppedCapture::start(&case, &home, PROFILE, &b);
     writer.step(1, false);
     std::fs::write(repo.join("actual.txt"), "independent competing capture C\n").unwrap();
@@ -251,7 +312,10 @@ fn intervening_writer_invalidates_incomplete_replacement() {
     let stale = invoke(
         &home,
         PROFILE,
-        &owned("resume", &replace_args(&repo, &key, "stale", &cursor)),
+        &owned(
+            "resume",
+            &advance_args(&repo, &key, "stale", &cursor, intent),
+        ),
     );
     assert!(!stale.status.success(), "{stale:?}");
     assert_eq!(files(&store.join("events")), immutable);
@@ -268,7 +332,7 @@ fn completed_retry_distinguishes_later_work_from_pending_work() {
     let a = capture_a(&repo, &key, &home);
     let cursor = read_cursor(&home, &repo, &a);
     std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
-    let b = replace_args(&repo, &key, "finished", &cursor);
+    let b = advance_args(&repo, &key, "finished", &cursor, "replace");
     let first = success(&invoke(&home, PROFILE, &owned("resume", &b)));
     assert_eq!(first["complete"], true);
 

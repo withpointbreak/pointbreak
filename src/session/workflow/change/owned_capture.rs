@@ -1,7 +1,7 @@
 //! Experimental capture under the binary's whole-command owner.
 //! The immutable operation plan is recovery state; C4 remains the sole publisher.
 use super::*;
-mod replacement;
+mod advance;
 use crate::model::{EngagementType, ReviewTargetRef, TargetRef};
 use crate::session::append_progress::consumer::{Consumer, ConsumerAcknowledgement};
 use crate::session::event::{EventType, WorkObjectProposedPayload, Writer};
@@ -23,7 +23,7 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
         &options.transition,
         ChangeCaptureTransitionV1::Advance { .. }
     ) {
-        return replacement::capture(options);
+        return advance::capture(options);
     }
     validate_operation_id(&options.operation_id)?;
     let descriptor = initial_descriptor(&options)?;

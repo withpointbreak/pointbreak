@@ -1198,7 +1198,7 @@ pub(in crate::session::append_progress) fn admit(
     Ok(())
 }
 
-/// Constant-size replacement proof under the existing publication lock. No
+/// Constant-size capture advance proof under the existing publication lock. No
 /// history census, derived repair or obligation settlement occurs here.
 #[cfg(any(target_os = "macos", windows))]
 pub(in crate::session::append_progress) fn validate_capture_prefix(
@@ -1210,12 +1210,25 @@ pub(in crate::session::append_progress) fn validate_capture_prefix(
     operation: &str,
     events: &[ShoreEvent],
 ) -> Result<()> {
-    if events.len() != 3 || !hash64(&anchor.prefix) {
-        return Err(fail("invalid replacement plan boundary"));
+    use crate::session::event::EventType::{
+        ChangeMembershipAsserted, ChangeRevisionRelationAsserted, WorkObjectProposed,
+    };
+    // The caller reconstructs the full plan from the signed admission and exact
+    // intent. Check its closed event sequence before reading any ledger receipts.
+    let kinds = || events.iter().map(|event| event.event_type);
+    let replacement = [
+        WorkObjectProposed,
+        ChangeMembershipAsserted,
+        ChangeRevisionRelationAsserted,
+    ];
+    let parallel = [WorkObjectProposed, ChangeMembershipAsserted];
+    let supported = kinds().eq(replacement) || (cfg!(target_os = "macos") && kinds().eq(parallel));
+    if !supported || !hash64(&anchor.prefix) {
+        return Err(fail("invalid capture advance plan boundary"));
     }
     let session = Session::new(root, guard, request, actor)?;
     let mut expected_head =
-        i64::try_from(anchor.head).map_err(|_| fail("replacement head overflow"))?;
+        i64::try_from(anchor.head).map_err(|_| fail("capture advance head overflow"))?;
     let mut prefix = anchor.prefix.clone();
     let mut missing = false;
     let mut expected_next = None;
@@ -1228,16 +1241,16 @@ pub(in crate::session::append_progress) fn validate_capture_prefix(
         )?;
         let snapshot = session.read(Some(&event.idempotency_key), Some(&attempt))?;
         if snapshot.state.binding.epoch != anchor.epoch {
-            return Err(fail("replacement enrollment epoch changed"));
+            return Err(fail("capture advance enrollment epoch changed"));
         }
         let expected = Receipt {
             sequence: expected_head
                 .checked_add(1)
-                .ok_or_else(|| fail("replacement head overflow"))?,
+                .ok_or_else(|| fail("capture advance head overflow"))?,
             key: event.idempotency_key.clone(),
             stored_sha256: sha256_bytes_hex(prepared.bytes()),
             stored_length: i64::try_from(prepared.bytes().len())
-                .map_err(|_| fail("replacement byte length"))?,
+                .map_err(|_| fail("capture advance byte length"))?,
             original_attempt: attempt,
         };
         match &snapshot.requested {
@@ -1250,7 +1263,7 @@ pub(in crate::session::append_progress) fn validate_capture_prefix(
             }
             Some(_) => {
                 return Err(fail(
-                    "replacement requires a new proposal and its own contiguous exact receipts; use a new captured state",
+                    "capture advance requires a new proposal and its own contiguous exact receipts; use a new captured state",
                 ));
             }
             None => {
@@ -1275,7 +1288,7 @@ pub(in crate::session::append_progress) fn validate_capture_prefix(
     }
     if state.head != expected_head || state.prefix != prefix {
         return Err(fail(
-            "replacement graph boundary changed after planning; intervening append prevents this incomplete operation from resuming",
+            "capture advance graph boundary changed after planning; intervening append prevents this incomplete operation from resuming",
         ));
     }
     if !state.phase.completed() {
@@ -1285,7 +1298,7 @@ pub(in crate::session::append_progress) fn validate_capture_prefix(
             || original.previous_prefix != prefix
         {
             return Err(fail(
-                "replacement has a foreign pending obligation; retry its original operation",
+                "capture advance has a foreign pending obligation; retry its original operation",
             ));
         }
     }
