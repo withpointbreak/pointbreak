@@ -319,7 +319,7 @@ Revision to the Change. The signed plan contains a proposal and a membership ass
 An interrupted retry must use the original intent and source. After explicit recovery,
 Inspector offers each current Revision with its own captured artifact and review evidence.
 
-On macOS, consolidate current Revisions with `--advance replace`. The cursor selects the
+On macOS and Windows, consolidate current Revisions with `--advance replace`. The cursor selects the
 first predecessor. Name each additional predecessor with `--predecessor <revision-id>` and
 its matching `--predecessor-artifact-hash <hash>`. The signed plan binds the exact predecessor
 set and records one supersession per distinct predecessor in canonical order. Retry with
@@ -350,7 +350,7 @@ source/caller review and separately admitted dependency, target and capacity rea
 
 ### Experimental repository-backed capture on Windows
 
-The private Windows Change entry supports initial capture, single-predecessor replacement and intentional parallel capture
+The private Windows Change entry supports initial capture, single-predecessor replacement, intentional parallel capture and multi-predecessor consolidation
 on a disposable, clone-local Git repository on fixed local NTFS. Pass the worktree root as the repository. Provision
 the empty store at the resolved Git common
 directory's `pointbreak` child with the enrolled store's protected owner DACL. The
@@ -363,6 +363,8 @@ and artifact through the rendered Current Revision control after reload. The foc
 test stops after B's first presence proof, retries the original plan, then opens both exact
 Revision views. It checks that B is the sole current Revision and A retains its signed observation.
 The parallel case opens both rendered current choices and checks that only A shows the original observation.
+The consolidation case interrupts C between supersessions. Inspector must offer only C as current,
+and A and B must each show the observation signed for that exact predecessor.
 
 * Acquire the stable lock in the physical Git common directory. Retain the ancestry,
   common directory, lock, worktree and store handles. Validate volume and file IDs,

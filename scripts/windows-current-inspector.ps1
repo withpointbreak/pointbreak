@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1 driver for the ignored NTFS current-read integration test.
 param(
     [string]$BrowserProbe,
-    [ValidateSet('EventChild','VolumeActivity','RecoverVolume','RecoverEvent','Replacement','Parallel')][string]$ContinuityControl
+    [ValidateSet('EventChild','VolumeActivity','RecoverVolume','RecoverEvent','Replacement','Parallel','Consolidation')][string]$ContinuityControl
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -199,11 +199,34 @@ function OpenCurrentChoice($receipt) {
 "@
     Require $clicked 'Could not select the exact current Revision control'
 }
-function CheckAdvanceDetail($original, $next, $event, [string]$stamp, [string]$intent) {
-    $factId=$event.payload.observationId
-    $title=$event.payload.title
-    foreach ($side in @('B','A')) {
-        $receipt=if ($side -ceq 'B') {$next} else {$original}
+function CheckConsolidationGraph($doc, $original, $peer, $successor) {
+    Require ($doc.summary.topology -ceq 'consolidation') 'Change detail did not show consolidation'
+    CheckCurrentRefs @($doc.currentRevisionRefs) @($successor)
+    Require ($doc.effectiveSupersedes.Count -eq 2) 'Expected two effective supersession edges'
+    foreach ($predecessor in @($original,$peer)) {
+        $count=0
+        foreach ($edge in $doc.effectiveSupersedes) {
+            if ($edge.Count -eq 2 -and
+                $edge[0].revisionId -ceq $successor.revision.revisionId -and
+                $edge[0].objectArtifactContentHash -ceq $successor.revision.objectArtifactContentHash -and
+                $edge[1].revisionId -ceq $predecessor.revision.revisionId -and
+                $edge[1].objectArtifactContentHash -ceq $predecessor.revision.objectArtifactContentHash) { $count++ }
+        }
+        Require ($count -eq 1) 'Consolidation edge differs from the captured Revisions'
+    }
+}
+function CheckAdvanceDetail($original, $next, $event, [string]$stamp, [string]$intent, $peer=$null, $peerEvent=$null) {
+    $members=@{A=$original;B=$next}
+    $observations=@{A=$event}
+    $sides=@('B','A')
+    if ($intent -ceq 'Consolidation') {
+        $members.B=$peer
+        $members.C=$next
+        $observations.B=$peerEvent
+        $sides=@('C','A','B')
+    }
+    foreach ($side in $sides) {
+        $receipt=$members[$side]
         $revision=$receipt.revision
         $path='/changes/'+[uri]::EscapeDataString($receipt.changeId)+'/revisions/'+[uri]::EscapeDataString($revision.revisionId)+'?artifactHash='+[uri]::EscapeDataString($revision.objectArtifactContentHash)
         $hash='#'+$path
@@ -212,7 +235,7 @@ function CheckAdvanceDetail($original, $next, $event, [string]$stamp, [string]$i
             $null=Evaluate ('location.hash='+(ConvertTo-Json -Compress -InputObject $changeRoute))
             $null=ReadCurrentChoices @($original,$next)
             OpenCurrentChoice $original
-        } elseif ($side -ceq 'A') {
+        } elseif ($side -cne $sides[0]) {
             $null=Evaluate ('location.hash='+(ConvertTo-Json -Compress -InputObject $hash))
         }
         $key=ConvertTo-Json -Compress -InputObject ($hash+':'+$stamp)
@@ -230,26 +253,36 @@ function CheckAdvanceDetail($original, $next, $event, [string]$stamp, [string]$i
 })()
 '@
         Require ($view.route -ceq $hash) ("Unexpected route for "+$side)
-        if ($side -ceq 'B') {
-            Require ($doc.revisionCurrency -ceq 'current' -and $doc.relationClassification -ceq 'current' -and @($doc.factPresentations).Count -eq 0 -and @($doc.factPorts).Count -eq 0) 'B acquired review evidence'
-            Require (@($view.cards).Count -eq 0 -and -not $view.text.Contains($title)) 'Inspector displayed A review evidence on B'
+        $signed=$observations[$side]
+        $currency=if ($signed -and $intent -cne 'Parallel') {'stale_by_supersession'} else {'current'}
+        $relation=if ($currency -ceq 'current') {'current'} else {'superseded'}
+        Require ($doc.revisionCurrency -ceq $currency -and $doc.relationClassification -ceq $relation) ("Unexpected exact currency or relation on "+$side)
+        Require (@($doc.factPorts).Count -eq 0) ("Unexpected fact port on "+$side)
+        foreach ($other in $observations.Keys) {
+            if ($other -cne $side) {
+                Require (-not $view.text.Contains($observations[$other].payload.title)) ("Inspector displayed another Revision's observation on "+$side)
+            }
+        }
+        $contentProperty=$doc.PSObject.Properties['factContentPresentations']
+        if (-not $signed) {
+            Require (@($doc.factPresentations).Count -eq 0 -and (-not $contentProperty -or @($contentProperty.Value.PSObject.Properties).Count -eq 0)) ("Unexpected review evidence on "+$side)
+            Require (@($view.cards).Count -eq 0) ("Inspector displayed a fact card on "+$side)
         } else {
-            $currency=if ($intent -ceq 'Parallel') {'current'} else {'stale_by_supersession'}
-            $relation=if ($intent -ceq 'Parallel') {'current'} else {'superseded'}
-            Require ($doc.revisionCurrency -ceq $currency) ("Unexpected A revisionCurrency: "+$doc.revisionCurrency)
-            Require ($doc.relationClassification -ceq $relation) ("Unexpected A relationClassification: "+$doc.relationClassification)
-            $factCount=@($doc.factPresentations).Count
-            Require ($factCount -eq 1 -and @($doc.factPorts).Count -eq 0) ("Expected one retained fact on A, found "+$factCount)
+            $factId=$signed.payload.observationId
+            $title=$signed.payload.title
+            Require (@($doc.factPresentations).Count -eq 1 -and $contentProperty -and @($contentProperty.Value.PSObject.Properties).Count -eq 1) ("Expected one original observation on "+$side)
             $fact=$doc.factPresentations[0]
-            Require ($event.payload.target.kind -ceq 'revision' -and $event.payload.target.revisionId -ceq $revision.revisionId -and $fact.family -ceq 'observation' -and $fact.factId -ceq $factId -and $fact.recordingEventId -ceq $event.eventId -and $fact.originRevision.revisionId -ceq $revision.revisionId -and $fact.originRevision.objectArtifactContentHash -ceq $revision.objectArtifactContentHash) 'Original A observation, recording event or exact origin differs'
-            $content=$doc.factContentPresentations.PSObject.Properties[$factId].Value.content
-            Require ($content.title -ceq $title) 'Published observation content differs from signed event'
-            Require (@($view.cards).Count -eq 1 -and $view.cards[0].id -ceq $factId -and $view.cards[0].visible -and $view.cards[0].text.Contains($title)) 'Inspector did not show the original A observation'
+            Require ($signed.payload.target.kind -ceq 'revision' -and $signed.payload.target.revisionId -ceq $revision.revisionId -and $fact.family -ceq 'observation' -and $fact.factId -ceq $factId -and $fact.recordingEventId -ceq $signed.eventId -and $fact.originRevision.revisionId -ceq $revision.revisionId -and $fact.originRevision.objectArtifactContentHash -ceq $revision.objectArtifactContentHash -and $fact.target.kind -ceq 'revision' -and $fact.target.revisionId -ceq $revision.revisionId) ("Signed observation or exact origin differs on "+$side)
+            $content=$contentProperty.Value.PSObject.Properties[$factId].Value.content
+            Require ($content.title -ceq $title) ("Published observation content differs on "+$side)
+            Require (@($view.cards).Count -eq 1 -and $view.cards[0].id -ceq $factId -and $view.cards[0].visible -and $view.cards[0].text.Contains($title)) ("Inspector did not show the original observation on "+$side)
         }
         $photo=DevTools 'Page.captureScreenshot' @{format='png'}
         [IO.File]::WriteAllBytes((Join-Path $evidence ("inspector-revision-"+$side+".png")),[Convert]::FromBase64String($photo.data))
     }
-    if ($intent -ceq 'Parallel') {
+    if ($intent -ceq 'Consolidation') {
+        Write-Output 'PASS Inspector shows only C as current and each signed observation only on its original predecessor'
+    } elseif ($intent -ceq 'Parallel') {
         Write-Output 'PASS Inspector shows both A and B as current and the signed observation only on A'
     } else {
         Write-Output 'PASS Inspector shows only B as current; the original signed observation is visible on superseded A and absent on B'
@@ -296,10 +329,19 @@ try {
         $evidence=Join-Path $base 'evidence'
         $capture=Get-Content -Raw -LiteralPath (Join-Path $evidence 'capture.stdout') | ConvertFrom-Json
         $parallelCase=$ContinuityControl -ceq 'Parallel'
-        $advanceCase=$ContinuityControl -in @('Replacement','Parallel')
+        $consolidationCase=$ContinuityControl -ceq 'Consolidation'
+        $peer=$null
+        $peerEvent=$null
+        $advanceCase=$ContinuityControl -in @('Replacement','Parallel','Consolidation')
         if ($advanceCase) {
             $original=$capture
-            $capture=Get-Content -Raw -LiteralPath (Join-Path $evidence ($ContinuityControl.ToLowerInvariant()+'-b.stdout')) | ConvertFrom-Json
+            $captureName=$ContinuityControl.ToLowerInvariant()+'-b.stdout'
+            if ($consolidationCase) {
+                $captureName='consolidation-c.stdout'
+                $peer=Get-Content -Raw -LiteralPath (Join-Path $evidence 'parallel-b.stdout') | ConvertFrom-Json
+                $peerEvent=Get-Content -Raw -LiteralPath (Join-Path $evidence 'observation-b.json') | ConvertFrom-Json
+            }
+            $capture=Get-Content -Raw -LiteralPath (Join-Path $evidence $captureName) | ConvertFrom-Json
             $observation=Get-Content -Raw -LiteralPath (Join-Path $evidence 'observation-a.json') | ConvertFrom-Json
         }
         $profile=Join-Path $base 'browser-profile'
@@ -326,16 +368,18 @@ try {
         }
         Save 'before-recovery.json' $before
         if ($advanceCase) {
-            Require ($before.status -eq 503 -and $before.body.code -ceq 'projection_unstable' -and $before.body.retryable -eq $true) 'Expected the old A projection to refuse a current read'
+            Require ($before.status -eq 503 -and $before.body.code -ceq 'projection_unstable' -and $before.body.retryable -eq $true) 'Expected the previous projection to refuse a current read'
             $priorPublications=@(Get-ChildItem -File -LiteralPath (Join-Path $store 'derived\publications'))
-            Require ($priorPublications.Count -eq 1) 'Expected the original A publication before explicit recovery'
-            $priorPublicationHash=(Get-FileHash -LiteralPath $priorPublications[0].FullName).Hash
+            $priorCount=if ($consolidationCase) {2} else {1}
+            Require ($priorPublications.Count -eq $priorCount) 'Unexpected publication count before explicit recovery'
+            $priorHashes=@{}
+            foreach ($publication in $priorPublications) { $priorHashes[$publication.FullName]=(Get-FileHash -LiteralPath $publication.FullName).Hash }
         } else {
             Require ($before.status -eq 503 -and $before.body.schema -ceq 'pointbreak.inspect-change-projection-error' -and $before.body.code -ceq 'projection_unstable' -and $before.body.retryable -eq $true -and $before.body.message -match 'projection absent; explicit rebuild required') 'Expected a retryable projection-absent response; see before-recovery.json'
             foreach ($path in @('derived','.pointbreak-derived','derived.rebuild.lock')) { Require (-not (Test-Path -LiteralPath (Join-Path $store $path))) 'Current read created recovery state' }
             Write-Output 'PASS before explicit recovery: HTTP 503 projection_unstable, projection absent'
         }
-        if ($ContinuityControl -and $ContinuityControl -notin @('RecoverVolume','Replacement','Parallel')) {
+        if ($ContinuityControl -and $ContinuityControl -notin @('RecoverVolume','Replacement','Parallel','Consolidation')) {
             CheckContinuity $ContinuityControl
             $caseCompleted=$true
             return
@@ -368,7 +412,7 @@ try {
         $route='/#/changes/'+[uri]::EscapeDataString($capture.changeId)
         $recoverVolume=$ContinuityControl -ceq 'RecoverVolume'
         $publications=Join-Path $store 'derived\publications'
-        $expectedPublications=if ($advanceCase) {2} else {1}
+        $expectedPublications=if ($advanceCase) {$priorCount+1} else {1}
         $selection=$route
         $separator='?'
         if ($recoverVolume) {
@@ -386,7 +430,7 @@ try {
         if ($recoverVolume) {
             Require ((Evaluate 'location.hash') -ceq $selection.Substring(1)) 'Selected Revision route was lost before recovery'
         } elseif ($advanceCase) {
-            Require (@(Get-ChildItem -LiteralPath $publications -File).Count -eq 1) 'Inspector published before explicit recovery'
+            Require (@(Get-ChildItem -LiteralPath $publications -File).Count -eq $priorCount) 'Inspector published before explicit recovery'
         } else {
             Require (-not (Test-Path -LiteralPath (Join-Path $store 'derived'))) 'Inspector initialized the projection before the explicit action'
         }
@@ -424,13 +468,15 @@ try {
         Require ($selected.Count -eq 1) 'Captured Change absent from recovered page'
         $refs=@($selected[0].currentRevisionRefs)
         $captures=@($capture)
-        if ($parallelCase) {
-            $captures=@($original,$capture)
-            Require ($selected[0].topology -ceq 'parallel_current') 'Expected parallel_current Change topology'
+        if ($parallelCase -or $consolidationCase) {
+            $topology=if ($parallelCase) {'parallel_current'} else {'consolidation'}
+            if ($parallelCase) { $captures=@($original,$capture) }
+            Require ($selected[0].topology -ceq $topology) ('Expected Change topology '+$topology)
             $changeReply=Fetch ($origin+'/api/v2/changes/'+[uri]::EscapeDataString($capture.changeId)) $token
-            Save 'parallel-change.json' $changeReply
+            Save ($ContinuityControl.ToLowerInvariant()+'-change.json') $changeReply
             Require ($changeReply.status -eq 200 -and $changeReply.body.schema -ceq 'pointbreak.review-change' -and $changeReply.body.summary.changeId -ceq $capture.changeId -and $after.body.projectionStamp -cmatch '^sha256:[0-9a-f]{64}$' -and $changeReply.body.projectionStamp -ceq $after.body.projectionStamp) 'Change detail differed from the recovered publication'
-            CheckCurrentRefs @($changeReply.body.currentRevisionRefs) $captures
+            if ($consolidationCase) { CheckConsolidationGraph $changeReply.body $original $peer $capture }
+            else { CheckCurrentRefs @($changeReply.body.currentRevisionRefs) $captures }
         }
         CheckCurrentRefs $refs $captures
         $posts=Evaluate 'window.__ntfsRecovery.length'
@@ -469,8 +515,8 @@ try {
         $key='#/changes/'+[uri]::EscapeDataString($capture.changeId)+'/revisions/'+[uri]::EscapeDataString($dom.revisionId)+'?artifactHash='+[uri]::EscapeDataString($dom.objectArtifactContentHash)+':'+$after.body.projectionStamp
         WaitPage ("document.querySelector('#detail-body')?.dataset.changeReadingKey === "+(ConvertTo-Json -InputObject $key -Compress)) 'Exact Revision view did not bind the captured artifact'
         if ($advanceCase) {
-            Require ((Get-FileHash -LiteralPath $priorPublications[0].FullName).Hash -ceq $priorPublicationHash) 'Original A publication changed'
-            CheckAdvanceDetail $original $capture $observation $after.body.projectionStamp $ContinuityControl
+            foreach ($path in $priorHashes.Keys) { Require ((Get-FileHash -LiteralPath $path).Hash -ceq $priorHashes[$path]) 'Previous publication changed' }
+            CheckAdvanceDetail $original $capture $observation $after.body.projectionStamp $ContinuityControl $peer $peerEvent
         }
         Save 'inspector-result.json' ([ordered]@{changeId=$dom.changeId;revisionId=$dom.revisionId;artifactHash=$dom.objectArtifactContentHash;currentChoices=$refs.Count;controls=$choices;label=$dom.label;beforeRecovery=@{httpStatus=$before.status;code=$before.body.code;message=$before.body.message};recoveryPosts=$posts;recoveryHttp=$recoveryStatus;projectionStamp=$after.body.projectionStamp})
         $caseCompleted=$true

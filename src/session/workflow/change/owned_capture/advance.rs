@@ -42,14 +42,13 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
             "pointbreak.owned-parallel-plan.v1",
             "owned_parallel_capture_v1",
         ),
-        #[cfg(target_os = "macos")]
         (ChangeAdvanceV1::Replace, true) => (
             "pointbreak.owned-consolidation-plan.v1",
             "owned_consolidation_capture_v1",
         ),
-        _ => {
+        (ChangeAdvanceV1::Parallel, true) => {
             return Err(invalid_input(
-                "additional predecessors require macOS owned replacement",
+                "parallel capture cannot name replacement predecessors",
             ));
         }
     };

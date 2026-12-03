@@ -128,7 +128,6 @@ fn sign_captured_observation() {
     );
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires a disposable enrolled parallel capture and its signing key"]
 fn sign_captured_peer_observation() {

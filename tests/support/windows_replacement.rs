@@ -20,55 +20,73 @@ fn request(f: &Fixture, name: &str, entry: &str, body: Value) -> Value {
     parse(&f.execute(name, cmd, Some(&body), 0))
 }
 
-fn observe_a(f: &Fixture, a: &Value) -> Value {
+fn observe(f: &Fixture, receipt: &Value, peer: bool) -> Value {
+    let (capture_name, signer_name, event_name, attempt) = if peer {
+        (
+            "capture-b.json",
+            "sign_captured_peer_observation",
+            "observation-b.json",
+            "d",
+        )
+    } else {
+        (
+            "capture-a.json",
+            "sign_captured_observation",
+            "observation.json",
+            "e",
+        )
+    };
+    let side = if peer { "b" } else { "a" };
     let parent = f.home.parent().unwrap().canonicalize().unwrap();
     fs::write(
-        parent.join("capture-a.json"),
-        serde_json::to_vec(a).unwrap(),
+        parent.join(capture_name),
+        serde_json::to_vec(receipt).unwrap(),
     )
     .unwrap();
     let library = PathBuf::from(std::env::var_os("POINTBREAK_CONSUMER_LIBTEST").unwrap());
     let mut signer = f.command(&library);
     signer.env("POINTBREAK_CONSUMER_FIXTURE", &parent).args([
         "--exact",
-        "session::append_progress::inspector_fixture::sign_captured_observation",
+        &format!("session::append_progress::inspector_fixture::{signer_name}"),
         "--ignored",
     ]);
     assert!(
-        f.execute("sign-observation", signer, None, 0)
+        f.execute(&format!("sign-observation-{side}"), signer, None, 0)
             .contains("1 passed; 0 failed")
     );
-    let event: Value =
-        serde_json::from_slice(&fs::read(parent.join("observation.json")).unwrap()).unwrap();
+    let event: Value = serde_json::from_slice(&fs::read(parent.join(event_name)).unwrap()).unwrap();
     assert_eq!(event["signature"]["alg"], "ed25519");
     assert_eq!(
         event["payload"]["target"]["revisionId"],
-        a["revision"]["revisionId"]
+        receipt["revision"]["revisionId"]
     );
     let appended = request(
         f,
-        "append-observation",
+        &format!("append-observation-{side}"),
         "__owned-append-v1",
         json!({
             "version":1,"root":f.repo.join(".git/pointbreak"),"requestId":"1".repeat(64),
             "enrollmentActor":"actor:consumer-test",
-            "operation":{"kind":"append","attemptId":"e".repeat(64),"event":event}
+            "operation":{"kind":"append","attemptId":attempt.repeat(64),"event":event}
         }),
     );
     assert_eq!(appended["finalized"], true);
     assert_eq!(appended["outcome"], "created");
+    fs::write(
+        f.evidence.join(format!("observation-{side}.json")),
+        serde_json::to_vec_pretty(&event).unwrap(),
+    )
+    .unwrap();
     event
 }
 
-fn run_advance(
+fn advance_command(
     f: &Fixture,
     case: &AdvanceCase,
-    name: &str,
     mode: &str,
     cursor: &str,
     intent: &str,
-    exit: i32,
-) -> String {
+) -> Command {
     let mut cmd = f.product();
     cmd.args([
         "__owned-change-v1",
@@ -93,7 +111,7 @@ fn run_advance(
     ])
     .arg(&f.key)
     .args(["--format", "json"]);
-    f.execute(name, cmd, None, exit)
+    cmd
 }
 
 #[test]
@@ -114,25 +132,24 @@ fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
 #[test]
 #[ignore = "requires the bound normal Windows owner console, Edge and one fresh NTFS fixture"]
 fn interrupted_parallel_retry_keeps_both_current_and_review_evidence_on_a() {
-    interrupted_retry(AdvanceCase {
-        intent: "parallel",
-        operation: "change-operation:ntfs-parallel-b",
-        summary: "parallel B",
-        source: "parallel B includes independent checksum verification\n",
-        schema: "pointbreak.owned-parallel-plan.v1",
-        event_count: 2,
-        receipt: "parallel-b",
-        inspector: "Parallel",
-    });
+    interrupted_retry(PARALLEL);
 }
 
-fn interrupted_retry(case: AdvanceCase) {
-    let (f, a) = captured_current_fixture();
-    let store = f.repo.join(".git/pointbreak");
-    let event = observe_a(&f, &a);
-    let data = |name, operation| {
+const PARALLEL: AdvanceCase = AdvanceCase {
+    intent: "parallel",
+    operation: "change-operation:ntfs-parallel-b",
+    summary: "parallel B",
+    source: "parallel B includes independent checksum verification\n",
+    schema: "pointbreak.owned-parallel-plan.v1",
+    event_count: 2,
+    receipt: "parallel-b",
+    inspector: "Parallel",
+};
+
+fn rebuilt_cursor(f: &Fixture, a: &Value, label: &str) -> String {
+    let data = |name: &str, operation: Value| {
         request(
-            &f,
+            f,
             name,
             "__owned-data-v1",
             json!({
@@ -141,19 +158,34 @@ fn interrupted_retry(case: AdvanceCase) {
             }),
         )
     };
-    data("rebuild-a", json!("rebuild"));
+    data(&format!("rebuild-{label}"), json!("rebuild"));
     let selection = data(
-        "cursor-a",
+        &format!("cursor-{label}"),
         json!({"review_cursor":{
             "changeId":a["changeId"],"revisionId":a["revision"]["revisionId"]
         }}),
     );
-    let cursor = selection["reviewCursor"]["token"].as_str().unwrap();
+    selection["reviewCursor"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn interrupted_retry(case: AdvanceCase) {
+    let (f, a) = captured_current_fixture();
+    let store = f.repo.join(".git/pointbreak");
+    observe(&f, &a, false);
+    let cursor = rebuilt_cursor(&f, &a, "a");
     let source = f.repo.join("actual.txt");
     let before = files(&store.join("events"));
     fs::write(&source, case.source).unwrap();
     let run = |name: &str, mode: &str, intent: &str, exit| {
-        run_advance(&f, &case, name, mode, cursor, intent, exit)
+        f.execute(
+            name,
+            advance_command(&f, &case, mode, &cursor, intent),
+            None,
+            exit,
+        )
     };
     run("interrupt-b", "resume-cut-after-presence", case.intent, 79);
 
@@ -274,11 +306,6 @@ fn interrupted_retry(case: AdvanceCase) {
         .cloned()
         .collect();
     let identities = ids(&paths);
-    fs::write(
-        f.evidence.join("observation-a.json"),
-        serde_json::to_vec_pretty(&event).unwrap(),
-    )
-    .unwrap();
     run_current_inspector(Some(case.inspector));
     assert_eq!(files(&store.join("operations")), plans);
     assert_eq!(files(&store.join("artifacts/objects")), artifacts);
@@ -289,3 +316,6 @@ fn interrupted_retry(case: AdvanceCase) {
         "PASS signed event, plan and artifact bytes, NTFS identities, and original settlement preserved"
     );
 }
+
+#[path = "windows_consolidation.rs"]
+mod consolidation;

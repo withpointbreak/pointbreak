@@ -218,3 +218,5 @@ operation and check both Revision views after explicit recovery. Parallel captur
 choices with the original signed observation visible only on A. Each evidence directory contains
 the ledger snapshots, exact A and B responses and screenshots. The launcher binds the ignored
 fixture signer from the same feature-enabled libtest through `POINTBREAK_CONSUMER_LIBTEST`.
+The consolidation case signs separate observations on A and B, resumes C between its two
+supersession events, and opens C and both historical exact views at one recovered stamp.
