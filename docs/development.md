@@ -314,7 +314,7 @@ writer prevents an incomplete replacement from continuing. A finished replacemen
 be retried after later writes have settled. Rebuild explicitly to read the new current
 Revision. Existing observations remain addressable on their original Revision.
 
-On macOS, use the same exact current cursor with `--advance parallel` to add a new current
+On macOS and Windows, use the same exact current cursor with `--advance parallel` to add a new current
 Revision to the Change. The signed plan contains a proposal and a membership assertion.
 An interrupted retry must use the original intent and source. After explicit recovery,
 Inspector offers each current Revision with its own captured artifact and review evidence.
@@ -343,7 +343,7 @@ source/caller review and separately admitted dependency, target and capacity rea
 
 ### Experimental repository-backed capture on Windows
 
-The private Windows Change entry supports initial capture and single-predecessor replacement
+The private Windows Change entry supports initial capture, single-predecessor replacement and intentional parallel capture
 on a disposable, clone-local Git repository on fixed local NTFS. Pass the worktree root as the repository. Provision
 the empty store at the resolved Git common
 directory's `pointbreak` child with the enrolled store's protected owner DACL. The
@@ -355,6 +355,7 @@ and publish the projection. The Windows current-read test checks the captured Re
 and artifact through the rendered Current Revision control after reload. The focused replacement
 test stops after B's first presence proof, retries the original plan, then opens both exact
 Revision views. It checks that B is the sole current Revision and A retains its signed observation.
+The parallel case opens both rendered current choices and checks that only A shows the original observation.
 
 * Acquire the stable lock in the physical Git common directory. Retain the ancestry,
   common directory, lock, worktree and store handles. Validate volume and file IDs,

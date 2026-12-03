@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1 driver for the ignored NTFS current-read integration test.
 param(
     [string]$BrowserProbe,
-    [ValidateSet('EventChild','VolumeActivity','RecoverVolume','RecoverEvent','Replacement')][string]$ContinuityControl
+    [ValidateSet('EventChild','VolumeActivity','RecoverVolume','RecoverEvent','Replacement','Parallel')][string]$ContinuityControl
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -160,21 +160,65 @@ function WaitPage([string]$expression,[string]$reason) {
     } while ($watch.Elapsed.TotalSeconds -lt 90)
     throw $reason
 }
-function CheckReplacementDetail($original, $replacement, $event, [string]$stamp) {
+function CheckCurrentRefs($refs, $captures) {
+    Require ($refs.Count -eq $captures.Count) 'Unexpected number of current Revisions'
+    foreach ($item in $captures) {
+        $matches=@($refs | Where-Object {
+            $_.revisionId -ceq $item.revision.revisionId -and $_.objectArtifactContentHash -ceq $item.revision.objectArtifactContentHash
+        })
+        Require ($matches.Count -eq 1) 'Current Revision differs from signed capture'
+    }
+}
+function ReadCurrentChoices($captures) {
+    WaitPage ('typeof window.__ntfsRecovery === "undefined" && document.querySelectorAll("#detail-body .detail-current-revisions button").length === '+$captures.Count) 'Inspector did not render the expected current choices'
+    $buttons=@(Evaluate @'
+[...document.querySelectorAll('#detail-body .detail-current-revisions button')].map(b => ({
+    changeId:b.dataset.changeId, revisionId:b.dataset.revisionId, objectArtifactContentHash:b.dataset.artifactHash,
+    visible:b.getBoundingClientRect().width>0 && b.getBoundingClientRect().height>0, label:b.getAttribute('aria-label')
+}))
+'@
+    )
+    CheckCurrentRefs $buttons $captures
+    foreach ($button in $buttons) {
+        Require ($button.visible -and $button.changeId -ceq $captures[0].changeId -and $button.label -like 'Current Revision:*' -and $button.label.Contains($button.revisionId) -and $button.label.Contains($button.objectArtifactContentHash)) 'Rendered Current Revision control differs from captured identity'
+    }
+    return $buttons
+}
+function OpenCurrentChoice($receipt) {
+    $change=ConvertTo-Json -InputObject $receipt.changeId -Compress
+    $revision=ConvertTo-Json -InputObject $receipt.revision.revisionId -Compress
+    $artifact=ConvertTo-Json -InputObject $receipt.revision.objectArtifactContentHash -Compress
+    $clicked=Evaluate @"
+(() => {
+    const buttons=[...document.querySelectorAll('#detail-body .detail-current-revisions button')];
+    const matches=buttons.filter(b=>b.dataset.changeId===$change && b.dataset.revisionId===$revision && b.dataset.artifactHash===$artifact);
+    if (matches.length!==1 || matches[0].disabled || !matches[0].getBoundingClientRect().width) return false;
+    matches[0].click();
+    return true;
+})()
+"@
+    Require $clicked 'Could not select the exact current Revision control'
+}
+function CheckAdvanceDetail($original, $next, $event, [string]$stamp, [string]$intent) {
     $factId=$event.payload.observationId
     $title=$event.payload.title
     foreach ($side in @('B','A')) {
-        $receipt=if ($side -ceq 'B') {$replacement} else {$original}
+        $receipt=if ($side -ceq 'B') {$next} else {$original}
         $revision=$receipt.revision
         $path='/changes/'+[uri]::EscapeDataString($receipt.changeId)+'/revisions/'+[uri]::EscapeDataString($revision.revisionId)+'?artifactHash='+[uri]::EscapeDataString($revision.objectArtifactContentHash)
         $hash='#'+$path
-        if ($side -ceq 'A') {
+        if ($side -ceq 'A' -and $intent -ceq 'Parallel') {
+            $changeRoute='#/changes/'+[uri]::EscapeDataString($original.changeId)
+            $null=Evaluate ('location.hash='+(ConvertTo-Json -Compress -InputObject $changeRoute))
+            $null=ReadCurrentChoices @($original,$next)
+            OpenCurrentChoice $original
+        } elseif ($side -ceq 'A') {
             $null=Evaluate ('location.hash='+(ConvertTo-Json -Compress -InputObject $hash))
         }
         $key=ConvertTo-Json -Compress -InputObject ($hash+':'+$stamp)
         WaitPage ("document.querySelector('#detail-body')?.dataset.changeReadingKey === "+$key) ("Exact "+$side+" did not render at the published stamp")
         $reply=Fetch ($origin+'/api/v2'+$path) $token
-        Save ("replacement-exact-"+$side+".json") $reply
+        Save ($intent.ToLowerInvariant()+"-exact-"+$side+".json") $reply
         Require ($reply.status -eq 200) ("Exact "+$side+" returned HTTP "+$reply.status)
         $doc=$reply.body
         Require ($doc.schema -ceq 'pointbreak.review-change-revision' -and $doc.changeId -ceq $receipt.changeId -and $doc.revision.revisionId -ceq $revision.revisionId -and $doc.revision.objectArtifactContentHash -ceq $revision.objectArtifactContentHash -and $doc.projectionStamp -ceq $stamp) ("Exact "+$side+" differed from the signed capture")
@@ -187,15 +231,17 @@ function CheckReplacementDetail($original, $replacement, $event, [string]$stamp)
 '@
         Require ($view.route -ceq $hash) ("Unexpected route for "+$side)
         if ($side -ceq 'B') {
-            Require ($doc.revisionCurrency -ceq 'current' -and @($doc.factPresentations).Count -eq 0 -and @($doc.factPorts).Count -eq 0) 'B acquired review evidence'
+            Require ($doc.revisionCurrency -ceq 'current' -and $doc.relationClassification -ceq 'current' -and @($doc.factPresentations).Count -eq 0 -and @($doc.factPorts).Count -eq 0) 'B acquired review evidence'
             Require (@($view.cards).Count -eq 0 -and -not $view.text.Contains($title)) 'Inspector displayed A review evidence on B'
         } else {
-            Require ($doc.revisionCurrency -ceq 'stale_by_supersession') ("Unexpected A revisionCurrency: "+$doc.revisionCurrency)
-            Require ($doc.relationClassification -ceq 'superseded') ("Unexpected A relationClassification: "+$doc.relationClassification)
+            $currency=if ($intent -ceq 'Parallel') {'current'} else {'stale_by_supersession'}
+            $relation=if ($intent -ceq 'Parallel') {'current'} else {'superseded'}
+            Require ($doc.revisionCurrency -ceq $currency) ("Unexpected A revisionCurrency: "+$doc.revisionCurrency)
+            Require ($doc.relationClassification -ceq $relation) ("Unexpected A relationClassification: "+$doc.relationClassification)
             $factCount=@($doc.factPresentations).Count
-            Require ($factCount -eq 1) ("Expected one retained fact on superseded A, found "+$factCount)
+            Require ($factCount -eq 1 -and @($doc.factPorts).Count -eq 0) ("Expected one retained fact on A, found "+$factCount)
             $fact=$doc.factPresentations[0]
-            Require ($fact.family -ceq 'observation' -and $fact.factId -ceq $factId -and $fact.recordingEventId -ceq $event.eventId -and $fact.originRevision.revisionId -ceq $revision.revisionId -and $fact.originRevision.objectArtifactContentHash -ceq $revision.objectArtifactContentHash) 'Original A observation, recording event or exact origin differs'
+            Require ($event.payload.target.kind -ceq 'revision' -and $event.payload.target.revisionId -ceq $revision.revisionId -and $fact.family -ceq 'observation' -and $fact.factId -ceq $factId -and $fact.recordingEventId -ceq $event.eventId -and $fact.originRevision.revisionId -ceq $revision.revisionId -and $fact.originRevision.objectArtifactContentHash -ceq $revision.objectArtifactContentHash) 'Original A observation, recording event or exact origin differs'
             $content=$doc.factContentPresentations.PSObject.Properties[$factId].Value.content
             Require ($content.title -ceq $title) 'Published observation content differs from signed event'
             Require (@($view.cards).Count -eq 1 -and $view.cards[0].id -ceq $factId -and $view.cards[0].visible -and $view.cards[0].text.Contains($title)) 'Inspector did not show the original A observation'
@@ -203,7 +249,11 @@ function CheckReplacementDetail($original, $replacement, $event, [string]$stamp)
         $photo=DevTools 'Page.captureScreenshot' @{format='png'}
         [IO.File]::WriteAllBytes((Join-Path $evidence ("inspector-revision-"+$side+".png")),[Convert]::FromBase64String($photo.data))
     }
-    Write-Output 'PASS Inspector shows only B as current; the original signed observation is visible on superseded A and absent on B'
+    if ($intent -ceq 'Parallel') {
+        Write-Output 'PASS Inspector shows both A and B as current and the signed observation only on A'
+    } else {
+        Write-Output 'PASS Inspector shows only B as current; the original signed observation is visible on superseded A and absent on B'
+    }
 }
 function Launch([string]$exe,[string]$arguments,[bool]$product) {
     $info=[Diagnostics.ProcessStartInfo]::new($exe,$arguments)
@@ -245,10 +295,11 @@ try {
         $store=Join-Path $repo '.git\pointbreak'
         $evidence=Join-Path $base 'evidence'
         $capture=Get-Content -Raw -LiteralPath (Join-Path $evidence 'capture.stdout') | ConvertFrom-Json
-        $replacementCase=$ContinuityControl -ceq 'Replacement'
-        if ($replacementCase) {
+        $parallelCase=$ContinuityControl -ceq 'Parallel'
+        $advanceCase=$ContinuityControl -in @('Replacement','Parallel')
+        if ($advanceCase) {
             $original=$capture
-            $capture=Get-Content -Raw -LiteralPath (Join-Path $evidence 'replacement-b.stdout') | ConvertFrom-Json
+            $capture=Get-Content -Raw -LiteralPath (Join-Path $evidence ($ContinuityControl.ToLowerInvariant()+'-b.stdout')) | ConvertFrom-Json
             $observation=Get-Content -Raw -LiteralPath (Join-Path $evidence 'observation-a.json') | ConvertFrom-Json
         }
         $profile=Join-Path $base 'browser-profile'
@@ -274,7 +325,7 @@ try {
             $before=Fetch ($origin+$changes) $token
         }
         Save 'before-recovery.json' $before
-        if ($replacementCase) {
+        if ($advanceCase) {
             Require ($before.status -eq 503 -and $before.body.code -ceq 'projection_unstable' -and $before.body.retryable -eq $true) 'Expected the old A projection to refuse a current read'
             $priorPublications=@(Get-ChildItem -File -LiteralPath (Join-Path $store 'derived\publications'))
             Require ($priorPublications.Count -eq 1) 'Expected the original A publication before explicit recovery'
@@ -284,7 +335,7 @@ try {
             foreach ($path in @('derived','.pointbreak-derived','derived.rebuild.lock')) { Require (-not (Test-Path -LiteralPath (Join-Path $store $path))) 'Current read created recovery state' }
             Write-Output 'PASS before explicit recovery: HTTP 503 projection_unstable, projection absent'
         }
-        if ($ContinuityControl -and $ContinuityControl -notin @('RecoverVolume','Replacement')) {
+        if ($ContinuityControl -and $ContinuityControl -notin @('RecoverVolume','Replacement','Parallel')) {
             CheckContinuity $ContinuityControl
             $caseCompleted=$true
             return
@@ -317,7 +368,7 @@ try {
         $route='/#/changes/'+[uri]::EscapeDataString($capture.changeId)
         $recoverVolume=$ContinuityControl -ceq 'RecoverVolume'
         $publications=Join-Path $store 'derived\publications'
-        $expectedPublications=if ($replacementCase) {2} else {1}
+        $expectedPublications=if ($advanceCase) {2} else {1}
         $selection=$route
         $separator='?'
         if ($recoverVolume) {
@@ -334,7 +385,7 @@ try {
         WaitPage 'document.querySelector("#derived-access-retry")?.getBoundingClientRect().width > 0 && !document.querySelector("#derived-access-retry").disabled && !location.hash.includes("token=")' 'Recovery action unavailable'
         if ($recoverVolume) {
             Require ((Evaluate 'location.hash') -ceq $selection.Substring(1)) 'Selected Revision route was lost before recovery'
-        } elseif ($replacementCase) {
+        } elseif ($advanceCase) {
             Require (@(Get-ChildItem -LiteralPath $publications -File).Count -eq 1) 'Inspector published before explicit recovery'
         } else {
             Require (-not (Test-Path -LiteralPath (Join-Path $store 'derived'))) 'Inspector initialized the projection before the explicit action'
@@ -372,7 +423,16 @@ try {
         $selected=@($after.body.changes | Where-Object { $_.changeId -ceq $capture.changeId })
         Require ($selected.Count -eq 1) 'Captured Change absent from recovered page'
         $refs=@($selected[0].currentRevisionRefs)
-        Require ($refs.Count -eq 1 -and $refs[0].revisionId -ceq $capture.revision.revisionId -and $refs[0].objectArtifactContentHash -ceq $capture.revision.objectArtifactContentHash) 'Current Revision differs from signed capture'
+        $captures=@($capture)
+        if ($parallelCase) {
+            $captures=@($original,$capture)
+            Require ($selected[0].topology -ceq 'parallel_current') 'Expected parallel_current Change topology'
+            $changeReply=Fetch ($origin+'/api/v2/changes/'+[uri]::EscapeDataString($capture.changeId)) $token
+            Save 'parallel-change.json' $changeReply
+            Require ($changeReply.status -eq 200 -and $changeReply.body.schema -ceq 'pointbreak.review-change' -and $changeReply.body.summary.changeId -ceq $capture.changeId -and $after.body.projectionStamp -cmatch '^sha256:[0-9a-f]{64}$' -and $changeReply.body.projectionStamp -ceq $after.body.projectionStamp) 'Change detail differed from the recovered publication'
+            CheckCurrentRefs @($changeReply.body.currentRevisionRefs) $captures
+        }
+        CheckCurrentRefs $refs $captures
         $posts=Evaluate 'window.__ntfsRecovery.length'
         Require ($posts -eq 1) 'Expected one explicit recovery request'
         if ($recoverVolume) {
@@ -400,27 +460,19 @@ try {
             $null=DevTools 'Page.navigate' @{url=($origin+$route)}
         }
         $null=DevTools 'Page.reload'
-        WaitPage 'typeof window.__ntfsRecovery === "undefined" && document.querySelectorAll("#detail-body .detail-current-revisions button").length === 1' 'Inspector did not render one current Revision'
-        $dom=Evaluate @'
-(() => {
- const b=document.querySelector('#detail-body .detail-current-revisions button');
- return {changeId:b.dataset.changeId,revisionId:b.dataset.revisionId,artifactHash:b.dataset.artifactHash,
-         visible:b.getBoundingClientRect().width>0 && b.getBoundingClientRect().height>0,
-         label:b.getAttribute('aria-label')};
-})()
-'@
-        Require ($dom.visible -and $dom.label -like 'Current Revision:*' -and $dom.changeId -ceq $capture.changeId -and $dom.revisionId -ceq $capture.revision.revisionId -and $dom.artifactHash -ceq $capture.revision.objectArtifactContentHash) 'Rendered Current Revision differs from captured identity'
+        $choices=@(ReadCurrentChoices $captures)
+        $dom=@($choices | Where-Object { $_.revisionId -ceq $capture.revision.revisionId })[0]
         $photo=DevTools 'Page.captureScreenshot' @{format='png'}
         [IO.File]::WriteAllBytes((Join-Path $evidence 'inspector-current.png'),[Convert]::FromBase64String($photo.data))
         # Open the exact Revision through that same rendered control.
-        $null=Evaluate "document.querySelector('#detail-body .detail-current-revisions button').click(); true"
-        $key='#/changes/'+[uri]::EscapeDataString($capture.changeId)+'/revisions/'+[uri]::EscapeDataString($dom.revisionId)+'?artifactHash='+[uri]::EscapeDataString($dom.artifactHash)+':'+$after.body.projectionStamp
+        OpenCurrentChoice $capture
+        $key='#/changes/'+[uri]::EscapeDataString($capture.changeId)+'/revisions/'+[uri]::EscapeDataString($dom.revisionId)+'?artifactHash='+[uri]::EscapeDataString($dom.objectArtifactContentHash)+':'+$after.body.projectionStamp
         WaitPage ("document.querySelector('#detail-body')?.dataset.changeReadingKey === "+(ConvertTo-Json -InputObject $key -Compress)) 'Exact Revision view did not bind the captured artifact'
-        if ($replacementCase) {
+        if ($advanceCase) {
             Require ((Get-FileHash -LiteralPath $priorPublications[0].FullName).Hash -ceq $priorPublicationHash) 'Original A publication changed'
-            CheckReplacementDetail $original $capture $observation $after.body.projectionStamp
+            CheckAdvanceDetail $original $capture $observation $after.body.projectionStamp $ContinuityControl
         }
-        Save 'inspector-result.json' ([ordered]@{changeId=$dom.changeId;revisionId=$dom.revisionId;artifactHash=$dom.artifactHash;currentChoices=$refs.Count;label=$dom.label;beforeRecovery=@{httpStatus=$before.status;code=$before.body.code;message=$before.body.message};recoveryPosts=$posts;recoveryHttp=$recoveryStatus;projectionStamp=$after.body.projectionStamp})
+        Save 'inspector-result.json' ([ordered]@{changeId=$dom.changeId;revisionId=$dom.revisionId;artifactHash=$dom.objectArtifactContentHash;currentChoices=$refs.Count;controls=$choices;label=$dom.label;beforeRecovery=@{httpStatus=$before.status;code=$before.body.code;message=$before.body.message};recoveryPosts=$posts;recoveryHttp=$recoveryStatus;projectionStamp=$after.body.projectionStamp})
         $caseCompleted=$true
         Write-Output 'PASS explicit recovery, rendered current Revision, and exact artifact'
     }

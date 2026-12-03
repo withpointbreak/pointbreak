@@ -213,7 +213,8 @@ Revision against the signed capture. The assigned fixture holds the response bod
 Inspector screenshot and exact Revision result. The separate `-BrowserProbe` mode
 checks Edge against a blank page during launcher preparation.
 
-The focused Windows replacement case interrupts the first B append, retries the original signed
-operation and checks both Revision views after explicit recovery. Its evidence directory contains
+The focused Windows replacement and parallel cases interrupt the first B append, retry the original signed
+operation and check both Revision views after explicit recovery. Parallel capture must render two current
+choices with the original signed observation visible only on A. Each evidence directory contains
 the ledger snapshots, exact A and B responses and screenshots. The launcher binds the ignored
 fixture signer from the same feature-enabled libtest through `POINTBREAK_CONSUMER_LIBTEST`.

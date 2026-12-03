@@ -1222,7 +1222,7 @@ pub(in crate::session::append_progress) fn validate_capture_prefix(
         ChangeRevisionRelationAsserted,
     ];
     let parallel = [WorkObjectProposed, ChangeMembershipAsserted];
-    let supported = kinds().eq(replacement) || (cfg!(target_os = "macos") && kinds().eq(parallel));
+    let supported = kinds().eq(replacement) || kinds().eq(parallel);
     if !supported || !hash64(&anchor.prefix) {
         return Err(fail("invalid capture advance plan boundary"));
     }

@@ -42,17 +42,10 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
             "pointbreak.owned-replacement-plan.v1",
             "owned_replace_capture_v1",
         ),
-        #[cfg(target_os = "macos")]
         ChangeAdvanceV1::Parallel => (
             "pointbreak.owned-parallel-plan.v1",
             "owned_parallel_capture_v1",
         ),
-        #[cfg(windows)]
-        ChangeAdvanceV1::Parallel => {
-            return Err(invalid_input(
-                "Windows owned capture does not support parallel advance",
-            ));
-        }
     };
     let cursor = crate::session::ReviewCursorV1::decode_token(review_cursor)?;
     if cursor.source_binding != crate::session::ReviewSourceBindingV1::Captured

@@ -1,9 +1,18 @@
-//! One real interrupted replacement followed by the exact B and A Inspector reads.
+//! Interrupted repository-backed advances followed by exact Inspector reads.
 use serde_json::json;
 
 use super::*;
 
-const SOURCE_B: &str = "replacement B includes checksum verification\n";
+struct AdvanceCase {
+    intent: &'static str,
+    operation: &'static str,
+    summary: &'static str,
+    source: &'static str,
+    schema: &'static str,
+    event_count: usize,
+    receipt: &'static str,
+    inspector: &'static str,
+}
 
 fn request(f: &Fixture, name: &str, entry: &str, body: Value) -> Value {
     let mut cmd = f.product();
@@ -51,7 +60,15 @@ fn observe_a(f: &Fixture, a: &Value) -> Value {
     event
 }
 
-fn run_replace(f: &Fixture, name: &str, mode: &str, cursor: &str, exit: i32) -> String {
+fn run_advance(
+    f: &Fixture,
+    case: &AdvanceCase,
+    name: &str,
+    mode: &str,
+    cursor: &str,
+    intent: &str,
+    exit: i32,
+) -> String {
     let mut cmd = f.product();
     cmd.args([
         "__owned-change-v1",
@@ -64,14 +81,14 @@ fn run_replace(f: &Fixture, name: &str, mode: &str, cursor: &str, exit: i32) -> 
     .arg(&f.repo)
     .args([
         "--operation-id",
-        "change-operation:ntfs-replace-b",
+        case.operation,
         "--cursor",
         cursor,
         "--advance",
-        "replace",
+        intent,
         "--include-untracked",
         "--summary",
-        "replacement B",
+        case.summary,
         "--sign-key",
     ])
     .arg(&f.key)
@@ -82,6 +99,34 @@ fn run_replace(f: &Fixture, name: &str, mode: &str, cursor: &str, exit: i32) -> 
 #[test]
 #[ignore = "requires the bound normal Windows owner console, Edge and one fresh NTFS fixture"]
 fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
+    interrupted_retry(AdvanceCase {
+        intent: "replace",
+        operation: "change-operation:ntfs-replace-b",
+        summary: "replacement B",
+        source: "replacement B includes checksum verification\n",
+        schema: "pointbreak.owned-replacement-plan.v1",
+        event_count: 3,
+        receipt: "replacement-b",
+        inspector: "Replacement",
+    });
+}
+
+#[test]
+#[ignore = "requires the bound normal Windows owner console, Edge and one fresh NTFS fixture"]
+fn interrupted_parallel_retry_keeps_both_current_and_review_evidence_on_a() {
+    interrupted_retry(AdvanceCase {
+        intent: "parallel",
+        operation: "change-operation:ntfs-parallel-b",
+        summary: "parallel B",
+        source: "parallel B includes independent checksum verification\n",
+        schema: "pointbreak.owned-parallel-plan.v1",
+        event_count: 2,
+        receipt: "parallel-b",
+        inspector: "Parallel",
+    });
+}
+
+fn interrupted_retry(case: AdvanceCase) {
     let (f, a) = captured_current_fixture();
     let store = f.repo.join(".git/pointbreak");
     let event = observe_a(&f, &a);
@@ -106,8 +151,11 @@ fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
     let cursor = selection["reviewCursor"]["token"].as_str().unwrap();
     let source = f.repo.join("actual.txt");
     let before = files(&store.join("events"));
-    fs::write(&source, SOURCE_B).unwrap();
-    run_replace(&f, "interrupt-b", "resume-cut-after-presence", cursor, 79);
+    fs::write(&source, case.source).unwrap();
+    let run = |name: &str, mode: &str, intent: &str, exit| {
+        run_advance(&f, &case, name, mode, cursor, intent, exit)
+    };
+    run("interrupt-b", "resume-cut-after-presence", case.intent, 79);
 
     let snapshot = |name| owned_capture_ledger::capture_ledger_snapshot(&store, &f.evidence, name);
     let partial = files(&store.join("events"));
@@ -116,11 +164,13 @@ fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
     let retained = plans
         .values()
         .map(|v| serde_json::from_slice::<Value>(v).unwrap())
-        .find(|v| v["schema"] == "pointbreak.owned-replacement-plan.v1")
+        .find(|v| v["schema"] == case.schema)
         .unwrap();
     assert!(retained["signature"].is_string());
     let frozen = retained["plan"]["events"].as_array().unwrap();
-    assert_eq!(frozen.len(), 3);
+    assert_eq!(frozen.len(), case.event_count);
+    assert_eq!(frozen[0]["eventType"], "t:02");
+    assert_eq!(frozen[1]["eventType"], "t:18");
     assert!(frozen.iter().all(|e| e["signature"]["alg"] == "ed25519"));
     assert_eq!(partial.len(), before.len() + 1);
     assert!(before.iter().all(|(p, b)| partial.get(p) == Some(b)));
@@ -139,14 +189,25 @@ fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
         format!("{:x}", Sha256::digest(first))
     );
 
+    let other_intent = if case.intent == "parallel" {
+        "replace"
+    } else {
+        "parallel"
+    };
+    assert!(run("refuse-intent", "resume", other_intent, 2).contains("different inputs"));
+    assert_eq!(snapshot("after-wrong-intent"), pending);
+    assert_eq!(files(&store.join("events")), partial);
+    assert_eq!(files(&store.join("operations")), plans);
+    assert_eq!(files(&store.join("artifacts/objects")), artifacts);
+
     fs::write(&source, "different working input during retry\n").unwrap();
-    assert!(run_replace(&f, "refuse-drift", "resume", cursor, 2).contains("source"));
+    assert!(run("refuse-drift", "resume", case.intent, 2).contains("source"));
     assert_eq!(snapshot("after-refusal"), pending);
     assert_eq!(files(&store.join("events")), partial);
     assert_eq!(files(&store.join("operations")), plans);
     assert_eq!(files(&store.join("artifacts/objects")), artifacts);
-    fs::write(&source, SOURCE_B).unwrap();
-    let b = parse(&run_replace(&f, "replacement-b", "resume", cursor, 0));
+    fs::write(&source, case.source).unwrap();
+    let b = parse(&run(case.receipt, "resume", case.intent, 0));
     assert_eq!(b["complete"], true);
     assert_eq!(b["changeId"], a["changeId"]);
     assert_ne!(b["revision"]["revisionId"], a["revision"]["revisionId"]);
@@ -167,10 +228,10 @@ fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
         assert_eq!(original[stored], obligation[expected]);
     }
     let complete = files(&store.join("events"));
-    assert_eq!(complete.len(), before.len() + 3);
+    assert_eq!(complete.len(), before.len() + case.event_count);
     assert!(partial.iter().all(|(p, v)| complete.get(p) == Some(v)));
     let receipts = b["events"].as_array().unwrap();
-    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts.len(), case.event_count);
     for (i, (e, r)) in frozen.iter().zip(receipts).enumerate() {
         let key = e["idempotencyKey"].as_str().unwrap();
         let file = store
@@ -188,10 +249,10 @@ fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
             settled["receipts"][key]["originalAttempt"]
         );
     }
-    let duplicate = parse(&run_replace(&f, "duplicate-b", "resume", cursor, 0));
+    let duplicate = parse(&run("duplicate-b", "resume", case.intent, 0));
     assert_eq!(duplicate["revision"], b["revision"]);
     let repeated = duplicate["events"].as_array().unwrap();
-    assert_eq!(repeated.len(), 3);
+    assert_eq!(repeated.len(), case.event_count);
     for (r, earlier) in repeated.iter().zip(receipts) {
         assert_eq!(r["outcome"], "existing");
         assert_eq!(r["eventId"], earlier["eventId"]);
@@ -200,8 +261,10 @@ fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
             earlier["appendAcknowledgement"]["attemptId"]
         );
     }
+    assert_eq!(snapshot("after-duplicate"), settled);
     println!(
-        "PASS interrupted A-to-B retry reused the signed plan and original attempt; duplicate created no Revision"
+        "PASS interrupted {} retry reused the signed plan and original attempt; duplicate created no Revision",
+        case.intent
     );
     assert_eq!(files(&store.join("events")), complete);
     let paths: Vec<_> = complete
@@ -216,7 +279,7 @@ fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
         serde_json::to_vec_pretty(&event).unwrap(),
     )
     .unwrap();
-    run_current_inspector(Some("Replacement"));
+    run_current_inspector(Some(case.inspector));
     assert_eq!(files(&store.join("operations")), plans);
     assert_eq!(files(&store.join("artifacts/objects")), artifacts);
     assert_eq!(files(&store.join("events")), complete);
