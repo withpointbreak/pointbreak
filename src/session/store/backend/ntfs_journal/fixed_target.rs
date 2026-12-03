@@ -1,4 +1,7 @@
 //! A single historical NTFS interval. Only clear, postflight-checked steps are resumable.
+use std::cell::Cell;
+use std::rc::Rc;
+
 use super::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_RECORDS, JOURNAL_READ_BUFFER_BYTES, JournalNativeCursor,
     read_i64, read_u64, take_record, validate_continuity, validate_record_name,
@@ -38,6 +41,9 @@ pub(crate) struct FixedTargetReader<S> {
     steps: u64,
     work: ScanWork,
     resumable: bool,
+    // Interior pages already proved for this ordinary one-step suffix.
+    interior: PageStart,
+    last_page: Option<PageStart>,
 }
 
 impl<S: JournalPageSource> FixedTargetReader<S> {
@@ -60,6 +66,8 @@ impl<S: JournalPageSource> FixedTargetReader<S> {
             steps: 0,
             work: ScanWork::default(),
             resumable: true,
+            interior: PageStart::default(),
+            last_page: None,
         })
     }
 
@@ -76,7 +84,14 @@ impl<S: JournalPageSource> FixedTargetReader<S> {
                 "regressing NTFS journal head after verified interval".into(),
             ));
         }
-        reader.next_usn = interval.endpoint.next_usn;
+        interval.last_head.set(reader.last_head);
+        let suffix = interval.suffix.get();
+        reader.interior = suffix.tail;
+        reader.next_usn = if reader.target.next_usn == suffix.verified_end {
+            suffix.verified_end
+        } else {
+            suffix.tail.usn
+        };
         Ok(reader)
     }
 
@@ -111,11 +126,18 @@ impl<S: JournalPageSource> FixedTargetReader<S> {
         let mut next = self.next_usn;
         let mut changed = false;
         let mut page_end = next;
-        while next < self.target.next_usn && self.work.pages - before.pages < PAGES_PER_STEP {
+        let page_limit = PAGES_PER_STEP - self.interior.pages;
+        let record_limit = before.records + (DEFAULT_MAX_RECORDS - self.interior.records);
+        while next < self.target.next_usn && self.work.pages - before.pages < page_limit {
             if !self.can_read_page() {
-                return Err(work_cap());
+                return Err(self.work_cap());
             }
             checkpoint()?;
+            self.last_page = Some(PageStart {
+                usn: next,
+                pages: self.interior.pages + self.work.pages - before.pages,
+                records: self.interior.records + self.work.records - before.records,
+            });
             self.work.pages += 1;
             let bytes = self.source.read_page(next, self.origin.journal_id)?;
             self.work.bytes += bytes.len() as u64;
@@ -124,7 +146,7 @@ impl<S: JournalPageSource> FixedTargetReader<S> {
                 next,
                 &self.target,
                 &mut self.work.records,
-                self.records_limit.min(before.records + DEFAULT_MAX_RECORDS),
+                self.records_limit.min(record_limit),
             )?;
             if changed {
                 break;
@@ -141,11 +163,23 @@ impl<S: JournalPageSource> FixedTargetReader<S> {
             return Ok(Step::Complete(self.target.clone()));
         }
         if self.steps == MAX_STEPS || !self.can_read_page() {
-            return Err(work_cap());
+            return Err(self.work_cap());
         }
         self.next_usn = next;
         self.resumable = true;
         Ok(Step::More { next_usn: next })
+    }
+
+    fn work_cap(&self) -> ShoreError {
+        ShoreError::Message(format!(
+            "NTFS fixed-target journal work cap was exhausted (steps={}, bytes={}/{}, records={}/{}, pages={})",
+            self.steps,
+            self.work.bytes,
+            self.bytes_limit,
+            self.work.records,
+            self.records_limit,
+            self.work.pages,
+        ))
     }
 
     fn can_read_page(&self) -> bool {
@@ -175,7 +209,9 @@ fn inspect_page(
     let mut changed = false;
     while !records.is_empty() {
         if *examined >= limit {
-            return Err(work_cap());
+            return Err(ShoreError::Message(format!(
+                "NTFS fixed-target journal work cap was exhausted (records={examined}/{limit})"
+            )));
         }
         *examined += 1;
         let record = take_record(&mut records).map_err(ShoreError::Message)?;
@@ -210,16 +246,51 @@ fn check_head(
     Ok(())
 }
 
-fn work_cap() -> ShoreError {
-    ShoreError::Message("NTFS fixed-target journal work cap was exhausted".into())
-}
-
 /// Private to the live reader process. The retained floor must still cover
 /// the original anchor on every suffix read, including an empty suffix.
 pub(crate) struct VerifiedInterval {
     pub(super) origin: JournalNativeCursor,
     pub(super) endpoint: JournalNativeCursor,
-    pub(super) last_head: std::cell::Cell<i64>,
+    last_head: Rc<Cell<i64>>,
+    suffix: Cell<RequestSuffix>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PageStart {
+    usn: i64,
+    pages: u64,
+    records: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RequestSuffix {
+    verified_end: i64,
+    tail: PageStart,
+}
+
+impl RequestSuffix {
+    fn empty(endpoint: i64) -> Self {
+        Self {
+            verified_end: endpoint,
+            tail: PageStart {
+                usn: endpoint,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl VerifiedInterval {
+    /// Start from the published endpoint on every operation. Retain the highest
+    /// observed head so a rollback between requests is still detectable.
+    pub(crate) fn for_request(&self) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            endpoint: self.endpoint.clone(),
+            last_head: Rc::clone(&self.last_head),
+            suffix: Cell::new(RequestSuffix::empty(self.endpoint.next_usn)),
+        }
+    }
 }
 
 pub(crate) trait JournalBudget {
@@ -257,8 +328,9 @@ impl<S: JournalPageSource> FixedTargetReader<S> {
                 Step::Complete(endpoint) => {
                     return Ok(VerifiedInterval {
                         origin: self.origin,
+                        suffix: Cell::new(RequestSuffix::empty(endpoint.next_usn)),
                         endpoint,
-                        last_head: self.last_head.into(),
+                        last_head: Rc::new(Cell::new(self.last_head)),
                     });
                 }
             }
@@ -274,6 +346,17 @@ impl<S: JournalPageSource> FixedTargetReader<S> {
         interval
             .last_head
             .set(interval.last_head.get().max(self.last_head));
+        // A moved head may extend the final (partly filled) page. Reread
+        // that page, charging actual work, and count all earlier pages
+        // against the original one-step limit. A failed check adds no coverage.
+        if let Ok(Step::Complete(end)) = &result
+            && let Some(tail) = self.last_page
+        {
+            interval.suffix.set(RequestSuffix {
+                verified_end: end.next_usn,
+                tail,
+            });
+        }
         result
     }
 }

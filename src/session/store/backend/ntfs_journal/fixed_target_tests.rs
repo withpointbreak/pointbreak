@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use super::fixed_target::{FixedTargetReader, JournalPageSource, Step};
+use super::fixed_target::{
+    FixedTargetReader, JournalBudget, JournalPageSource, Step, VerifiedInterval,
+};
 use super::tests::{cursor, page, record};
 use super::{JOURNAL_READ_BUFFER_BYTES, JournalNativeCursor};
 use crate::error::{Result, ShoreError};
@@ -327,25 +329,33 @@ fn retained_handle_separates_the_verified_prefix_from_a_transient_event_suffix()
     assert!(suffix.work().records > 0);
 }
 
+#[derive(Default)]
+struct Charges {
+    records: Cell<u64>,
+    limit: Option<u64>,
+    cancelled: Cell<bool>,
+}
+impl JournalBudget for Charges {
+    fn remaining(&self) -> Result<(u64, u64)> {
+        Ok((
+            u64::MAX,
+            self.limit.unwrap_or(u64::MAX) - self.records.get(),
+        ))
+    }
+    fn checkpoint(&self) -> Result<()> {
+        if self.cancelled.get() {
+            return Err(ShoreError::Message("cancelled".into()));
+        }
+        Ok(())
+    }
+    fn account(&self, _: u64, records: u64) -> Result<()> {
+        self.records.set(self.records.get() + records);
+        Ok(())
+    }
+}
+
 #[test]
 fn recovered_suffix_keeps_original_retention_and_checks_work_on_failure() {
-    use super::fixed_target::JournalBudget;
-    #[derive(Default)]
-    struct Charges {
-        records: Cell<u64>,
-    }
-    impl JournalBudget for Charges {
-        fn remaining(&self) -> Result<(u64, u64)> {
-            Ok((u64::MAX, u64::MAX))
-        }
-        fn checkpoint(&self) -> Result<()> {
-            Ok(())
-        }
-        fn account(&self, _: u64, records: u64) -> Result<()> {
-            self.records.set(self.records.get() + records);
-            Ok(())
-        }
-    }
     let budget = Charges::default();
     let mut pages = Pages::new(181);
     let prefix = FixedTargetReader::begin(&mut pages, &cursor(11, 7), u64::MAX, u64::MAX)
@@ -367,9 +377,144 @@ fn recovered_suffix_keeps_original_retention_and_checks_work_on_failure() {
         assert!(FixedTargetReader::suffix(&mut bad, &prefix, u64::MAX, u64::MAX).is_err());
         assert!(bad.requests.is_empty());
     }
-    let mut invalid = Pages::new(192);
-    invalid.first_page = Some(page(192, &[record(3, 40, 181, "")]));
+    let mut invalid = Pages::new(193);
+    invalid.first_page = Some(page(193, &[record(3, 40, 191, "")]));
     let mut reader = FixedTargetReader::suffix(&mut invalid, &prefix, u64::MAX, u64::MAX).unwrap();
     assert!(reader.check_suffix(&prefix, &budget).is_err());
     assert_eq!(budget.records.get(), 21);
+}
+
+#[test]
+fn repeated_checks_share_only_the_request_prefix_and_keep_the_original_step_limit() {
+    let budget = Charges::default();
+    let mut pages = Pages::new(7);
+    let published = FixedTargetReader::begin(&mut pages, &cursor(11, 7), u64::MAX, u64::MAX)
+        .unwrap()
+        .prove(&budget)
+        .unwrap();
+    let request = published.for_request();
+    let check = |pages: &mut Pages, proof: &VerifiedInterval| {
+        let mut reader = FixedTargetReader::suffix(pages, proof, u64::MAX, u64::MAX)?;
+        reader.check_suffix(proof, &budget)
+    };
+    let mut first = Pages::new(162);
+    assert_eq!(
+        check(&mut first, &request).unwrap(),
+        Step::Complete(cursor(11, 162))
+    );
+    assert_eq!(first.requests.len(), 16);
+
+    let mut stable = Pages::new(162);
+    assert_eq!(
+        check(&mut stable, &request).unwrap(),
+        Step::Complete(cursor(11, 162))
+    );
+    assert!(stable.requests.is_empty());
+    budget.cancelled.set(true);
+    assert!(
+        check(&mut stable, &request)
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled")
+    );
+    budget.cancelled.set(false);
+    stable.head_updates.push((0, cursor(11, 162), 8));
+    assert!(check(&mut stable, &request).is_err());
+
+    // A new request has to read all 16 pages again, even at the same head.
+    let mut fresh = Pages::new(162);
+    assert_eq!(
+        check(&mut fresh, &published.for_request()).unwrap(),
+        Step::Complete(cursor(11, 162))
+    );
+    assert_eq!(first.requests, fresh.requests);
+    assert!(check(&mut Pages::new(161), &published.for_request()).is_err());
+    let mut boundary = Pages::new(167);
+    boundary.change_at = Some(162);
+    assert_eq!(check(&mut boundary, &request).unwrap(), Step::Changed);
+    assert_eq!(boundary.requests, [157]);
+    let mut changed_again = Pages::new(168);
+    changed_again.change_at = Some(162);
+    assert_eq!(check(&mut changed_again, &request).unwrap(), Step::Changed);
+
+    // A seventeenth page still requires explicit recovery, including on retry.
+    for _ in 0..2 {
+        let mut large = Pages::new(168);
+        assert_eq!(
+            check(&mut large, &request).unwrap(),
+            Step::More { next_usn: 167 }
+        );
+        assert_eq!(large.requests, [157]);
+    }
+}
+
+#[test]
+fn exact_request_rechecks_a_growing_2622_record_suffix_within_the_visit_budget() {
+    struct Packed {
+        head: i64,
+        bytes: Vec<u8>,
+    }
+    impl JournalPageSource for &mut Packed {
+        fn head(&self) -> Result<(JournalNativeCursor, i64)> {
+            Ok((cursor(11, self.head), 0))
+        }
+        fn read_page(&mut self, start: i64, _: u64) -> Result<&[u8]> {
+            let end = (start + 1023).min(self.head);
+            let records: Vec<_> = (start..end).map(|usn| record(2, 40, usn, "")).collect();
+            self.bytes = page(end, &records);
+            Ok(&self.bytes)
+        }
+    }
+    let budget = Charges {
+        limit: Some(100_000),
+        ..Default::default()
+    };
+    let mut pages = Packed {
+        head: 7,
+        bytes: Vec::new(),
+    };
+    let published = FixedTargetReader::begin(&mut pages, &cursor(11, 7), u64::MAX, u64::MAX)
+        .unwrap()
+        .prove(&budget)
+        .unwrap();
+    let request = published.for_request();
+    for extra in 0..64 {
+        pages.head = 7 + 2622 + extra;
+        let head = pages.head;
+        let (bytes, records) = budget.remaining().unwrap();
+        let mut reader = FixedTargetReader::suffix(&mut pages, &request, bytes, records).unwrap();
+        assert_eq!(
+            reader.check_suffix(&request, &budget).unwrap(),
+            Step::Complete(cursor(11, head))
+        );
+        assert_eq!(reader.work().pages, if extra == 0 { 3 } else { 1 });
+    }
+    assert_eq!(budget.records.get(), 2622 + (577..=639).sum::<u64>());
+
+    // Reopening at the published endpoint for every gate exhausts the same
+    // budget even if the volume stops growing.
+    let cold = Charges {
+        limit: Some(100_000),
+        ..Default::default()
+    };
+    for _ in 0..37 {
+        let (bytes, records) = cold.remaining().unwrap();
+        let fresh = published.for_request();
+        let mut reader = FixedTargetReader::suffix(&mut pages, &fresh, bytes, records).unwrap();
+        assert!(matches!(
+            reader.check_suffix(&fresh, &cold).unwrap(),
+            Step::Complete(_)
+        ));
+    }
+    let (bytes, records) = cold.remaining().unwrap();
+    let fresh = published.for_request();
+    let mut reader = FixedTargetReader::suffix(&mut pages, &fresh, bytes, records).unwrap();
+    assert!(
+        reader
+            .check_suffix(&fresh, &cold)
+            .unwrap_err()
+            .to_string()
+            .contains("work cap")
+    );
+    assert_eq!(cold.records.get(), 100_000);
 }

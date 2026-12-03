@@ -324,7 +324,10 @@ try {
             $exact=$origin+'/api/v2/changes/'+[uri]::EscapeDataString($capture.changeId)+'/revisions/'+[uri]::EscapeDataString($capture.revision.revisionId)+'?artifactHash='+[uri]::EscapeDataString($capture.revision.objectArtifactContentHash)
             $detail=Fetch $exact $token
             Save 'recovered-exact-detail.json' $detail
-            Require ($detail.status -eq 200 -and $detail.body.projectionStamp -ceq $after.body.projectionStamp -and $detail.body.changeId -ceq $capture.changeId -and $detail.body.revision.revisionId -ceq $capture.revision.revisionId -and $detail.body.revision.objectArtifactContentHash -ceq $capture.revision.objectArtifactContentHash -and $detail.body.revisionCurrency -ceq 'current') 'Recovered exact detail did not match signed capture'
+            if ($detail.status -ne 200) {
+                throw ("Recovered exact detail HTTP " + $detail.status + " " + $detail.body.code + " " + $detail.body.message)
+            }
+            Require ($detail.body.projectionStamp -ceq $after.body.projectionStamp -and $detail.body.changeId -ceq $capture.changeId -and $detail.body.revision.revisionId -ceq $capture.revision.revisionId -and $detail.body.revision.objectArtifactContentHash -ceq $capture.revision.objectArtifactContentHash -and $detail.body.revisionCurrency -ceq 'current') 'Recovered exact detail did not match signed capture'
             $status=Fetch ($origin+'/api/derived-access/status') $token
             Save 'published-generation.json' $published
             Require ($status.body.generationId -ceq $published.generationId) 'Changes read did not use the new generation'

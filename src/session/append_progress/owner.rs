@@ -124,7 +124,7 @@ impl<T> ChildHistory<T> {
 #[cfg(windows)]
 impl OwnedDataCommand {
     pub(super) fn published_history(&self) -> super::read::ProgressHistory {
-        self.history.borrow().published.clone()
+        self.history.borrow().published.for_request()
     }
 
     /// Called while the data loop holds the cancellation slot for this job.

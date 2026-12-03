@@ -121,6 +121,16 @@ pub(super) struct ProgressHistory {
 }
 impl ProgressHistory {
     #[cfg(windows)]
+    pub(super) fn for_request(&self) -> Self {
+        Self {
+            proof: self
+                .proof
+                .as_ref()
+                .map(|proof| std::rc::Rc::new((proof.0.clone(), proof.1.for_request()))),
+        }
+    }
+
+    #[cfg(windows)]
     pub(super) fn has_interval(&self) -> bool {
         self.proof.is_some()
     }

@@ -68,10 +68,11 @@ pub fn run_owned_data_request(
             #[cfg(windows)]
             {
                 super::data_work_checkpoint()?;
-                owner
-                    .history
-                    .borrow_mut()
-                    .stage(cancelled, _work.0.deadline(), context.history);
+                owner.history.borrow_mut().stage(
+                    cancelled,
+                    _work.0.deadline(),
+                    context.history.for_request(),
+                );
             }
             Ok(serde_json::json!({"version":1,"operation":"rebuild","publication":publication}))
         }
