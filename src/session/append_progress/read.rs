@@ -182,7 +182,6 @@ pub(in crate::session) struct ReadContext {
 }
 #[cfg(any(target_os = "macos", windows))]
 impl ReadContext {
-    #[cfg(target_os = "macos")]
     pub(in crate::session) fn begin(
         repo: &std::path::Path,
         request: &str,

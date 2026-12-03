@@ -172,7 +172,7 @@ pub(in crate::session) fn data_selected() -> bool {
 
 /// A serial read phase of the already-owned Change command. No new process
 /// authority is minted, and no native or clone owner may overlap this phase.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn with_change_data_phase<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
     require_quiescent()?;
     if !super::consumer::selected() || data_selected() {

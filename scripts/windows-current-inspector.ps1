@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1 driver for the ignored NTFS current-read integration test.
 param(
     [string]$BrowserProbe,
-    [ValidateSet('EventChild','VolumeActivity','RecoverVolume','RecoverEvent')][string]$ContinuityControl
+    [ValidateSet('EventChild','VolumeActivity','RecoverVolume','RecoverEvent','Replacement')][string]$ContinuityControl
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -160,6 +160,48 @@ function WaitPage([string]$expression,[string]$reason) {
     } while ($watch.Elapsed.TotalSeconds -lt 90)
     throw $reason
 }
+function CheckReplacementDetail($original, $replacement, $event, [string]$stamp) {
+    $factId=$event.payload.observationId
+    $title=$event.payload.title
+    foreach ($side in @('B','A')) {
+        $receipt=if ($side -ceq 'B') {$replacement} else {$original}
+        $revision=$receipt.revision
+        $path='/changes/'+[uri]::EscapeDataString($receipt.changeId)+'/revisions/'+[uri]::EscapeDataString($revision.revisionId)+'?artifactHash='+[uri]::EscapeDataString($revision.objectArtifactContentHash)
+        $hash='#'+$path
+        if ($side -ceq 'A') {
+            $null=Evaluate ('location.hash='+(ConvertTo-Json -Compress -InputObject $hash))
+        }
+        $key=ConvertTo-Json -Compress -InputObject ($hash+':'+$stamp)
+        WaitPage ("document.querySelector('#detail-body')?.dataset.changeReadingKey === "+$key) ("Exact "+$side+" did not render at the published stamp")
+        $reply=Fetch ($origin+'/api/v2'+$path) $token
+        Save ("replacement-exact-"+$side+".json") $reply
+        Require ($reply.status -eq 200) ("Exact "+$side+" returned HTTP "+$reply.status)
+        $doc=$reply.body
+        Require ($doc.schema -ceq 'pointbreak.review-change-revision' -and $doc.changeId -ceq $receipt.changeId -and $doc.revision.revisionId -ceq $revision.revisionId -and $doc.revision.objectArtifactContentHash -ceq $revision.objectArtifactContentHash -and $doc.projectionStamp -ceq $stamp) ("Exact "+$side+" differed from the signed capture")
+        $view=Evaluate @'
+(() => {
+ const detail=document.querySelector('#detail-body');
+ const cards=[...detail.querySelectorAll('article[data-fact-id]')];
+ return {text:detail.innerText, route:location.hash, cards:cards.map(c=>({id:c.dataset.factId,text:c.innerText,visible:c.getBoundingClientRect().height>0}))};
+})()
+'@
+        Require ($view.route -ceq $hash) ("Unexpected route for "+$side)
+        if ($side -ceq 'B') {
+            Require ($doc.revisionCurrency -ceq 'current' -and @($doc.factPresentations).Count -eq 0 -and @($doc.factPorts).Count -eq 0) 'B acquired review evidence'
+            Require (@($view.cards).Count -eq 0 -and -not $view.text.Contains($title)) 'Inspector displayed A review evidence on B'
+        } else {
+            Require ($doc.revisionCurrency -ceq 'superseded' -and @($doc.factPresentations).Count -eq 1) 'Expected one retained fact on superseded A'
+            $fact=$doc.factPresentations[0]
+            Require ($fact.family -ceq 'observation' -and $fact.factId -ceq $factId -and $fact.recordingEventId -ceq $event.eventId -and $fact.originRevision.revisionId -ceq $revision.revisionId -and $fact.originRevision.objectArtifactContentHash -ceq $revision.objectArtifactContentHash) 'Original A observation, recording event or exact origin differs'
+            $content=$doc.factContentPresentations.PSObject.Properties[$factId].Value.content
+            Require ($content.title -ceq $title) 'Published observation content differs from signed event'
+            Require (@($view.cards).Count -eq 1 -and $view.cards[0].id -ceq $factId -and $view.cards[0].visible -and $view.cards[0].text.Contains($title)) 'Inspector did not show the original A observation'
+        }
+        $photo=DevTools 'Page.captureScreenshot' @{format='png'}
+        [IO.File]::WriteAllBytes((Join-Path $evidence ("inspector-revision-"+$side+".png")),[Convert]::FromBase64String($photo.data))
+    }
+    Write-Output 'PASS Inspector shows only B as current; the original signed observation is visible on superseded A and absent on B'
+}
 function Launch([string]$exe,[string]$arguments,[bool]$product) {
     $info=[Diagnostics.ProcessStartInfo]::new($exe,$arguments)
     $info.UseShellExecute=$false
@@ -200,6 +242,12 @@ try {
         $store=Join-Path $repo '.git\pointbreak'
         $evidence=Join-Path $base 'evidence'
         $capture=Get-Content -Raw -LiteralPath (Join-Path $evidence 'capture.stdout') | ConvertFrom-Json
+        $replacementCase=$ContinuityControl -ceq 'Replacement'
+        if ($replacementCase) {
+            $original=$capture
+            $capture=Get-Content -Raw -LiteralPath (Join-Path $evidence 'replacement-b.stdout') | ConvertFrom-Json
+            $observation=Get-Content -Raw -LiteralPath (Join-Path $evidence 'observation-a.json') | ConvertFrom-Json
+        }
         $profile=Join-Path $base 'browser-profile'
         $server=Launch $env:POINTBREAK_NTFS_PRODUCT '__owned-inspect-v1' $true
         $serverErr=$server.StandardError.ReadToEndAsync()
@@ -223,10 +271,17 @@ try {
             $before=Fetch ($origin+$changes) $token
         }
         Save 'before-recovery.json' $before
-        Require ($before.status -eq 503 -and $before.body.schema -ceq 'pointbreak.inspect-change-projection-error' -and $before.body.code -ceq 'projection_unstable' -and $before.body.retryable -eq $true -and $before.body.message -match 'projection absent; explicit rebuild required') 'Expected a retryable projection-absent response; see before-recovery.json'
-        foreach ($path in @('derived','.pointbreak-derived','derived.rebuild.lock')) { Require (-not (Test-Path -LiteralPath (Join-Path $store $path))) 'Current read created recovery state' }
-        Write-Output 'PASS before explicit recovery: HTTP 503 projection_unstable, projection absent'
-        if ($ContinuityControl -and $ContinuityControl -cne 'RecoverVolume') {
+        if ($replacementCase) {
+            Require ($before.status -eq 503 -and $before.body.code -ceq 'projection_unstable' -and $before.body.retryable -eq $true) 'Expected the old A projection to refuse a current read'
+            $priorPublications=@(Get-ChildItem -File -LiteralPath (Join-Path $store 'derived\publications'))
+            Require ($priorPublications.Count -eq 1) 'Expected the original A publication before explicit recovery'
+            $priorPublicationHash=(Get-FileHash -LiteralPath $priorPublications[0].FullName).Hash
+        } else {
+            Require ($before.status -eq 503 -and $before.body.schema -ceq 'pointbreak.inspect-change-projection-error' -and $before.body.code -ceq 'projection_unstable' -and $before.body.retryable -eq $true -and $before.body.message -match 'projection absent; explicit rebuild required') 'Expected a retryable projection-absent response; see before-recovery.json'
+            foreach ($path in @('derived','.pointbreak-derived','derived.rebuild.lock')) { Require (-not (Test-Path -LiteralPath (Join-Path $store $path))) 'Current read created recovery state' }
+            Write-Output 'PASS before explicit recovery: HTTP 503 projection_unstable, projection absent'
+        }
+        if ($ContinuityControl -and $ContinuityControl -notin @('RecoverVolume','Replacement')) {
             CheckContinuity $ContinuityControl
             $caseCompleted=$true
             return
@@ -259,7 +314,7 @@ try {
         $route='/#/changes/'+[uri]::EscapeDataString($capture.changeId)
         $recoverVolume=$ContinuityControl -ceq 'RecoverVolume'
         $publications=Join-Path $store 'derived\publications'
-        $expectedPublications=1
+        $expectedPublications=if ($replacementCase) {2} else {1}
         $selection=$route
         $separator='?'
         if ($recoverVolume) {
@@ -276,6 +331,8 @@ try {
         WaitPage 'document.querySelector("#derived-access-retry")?.getBoundingClientRect().width > 0 && !document.querySelector("#derived-access-retry").disabled && !location.hash.includes("token=")' 'Recovery action unavailable'
         if ($recoverVolume) {
             Require ((Evaluate 'location.hash') -ceq $selection.Substring(1)) 'Selected Revision route was lost before recovery'
+        } elseif ($replacementCase) {
+            Require (@(Get-ChildItem -LiteralPath $publications -File).Count -eq 1) 'Inspector published before explicit recovery'
         } else {
             Require (-not (Test-Path -LiteralPath (Join-Path $store 'derived'))) 'Inspector initialized the projection before the explicit action'
         }
@@ -356,6 +413,10 @@ try {
         $null=Evaluate "document.querySelector('#detail-body .detail-current-revisions button').click(); true"
         $key='#/changes/'+[uri]::EscapeDataString($capture.changeId)+'/revisions/'+[uri]::EscapeDataString($dom.revisionId)+'?artifactHash='+[uri]::EscapeDataString($dom.artifactHash)+':'+$after.body.projectionStamp
         WaitPage ("document.querySelector('#detail-body')?.dataset.changeReadingKey === "+(ConvertTo-Json -InputObject $key -Compress)) 'Exact Revision view did not bind the captured artifact'
+        if ($replacementCase) {
+            Require ((Get-FileHash -LiteralPath $priorPublications[0].FullName).Hash -ceq $priorPublicationHash) 'Original A publication changed'
+            CheckReplacementDetail $original $capture $observation $after.body.projectionStamp
+        }
         Save 'inspector-result.json' ([ordered]@{changeId=$dom.changeId;revisionId=$dom.revisionId;artifactHash=$dom.artifactHash;currentChoices=$refs.Count;label=$dom.label;beforeRecovery=@{httpStatus=$before.status;code=$before.body.code;message=$before.body.message};recoveryPosts=$posts;recoveryHttp=$recoveryStatus;projectionStamp=$after.body.projectionStamp})
         $caseCompleted=$true
         Write-Output 'PASS explicit recovery, rendered current Revision, and exact artifact'

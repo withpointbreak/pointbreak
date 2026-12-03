@@ -206,7 +206,7 @@ pub(in crate::session) struct CaptureAnchor {
 
 /// Read before opening any mutation/clone guard. Returned values contain no
 /// native owner; the new authority admission must validate the detached anchor.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn capture_anchor(
     repo: &Path,
     actor: &str,
@@ -349,7 +349,7 @@ impl Consumer {
             let discovered = ntfs::open(common.common_dir(), true, false, false)?;
             if file_identity(&dot_git)? != file_identity(&discovered)? {
                 return Err(refuse(
-                    "Windows initial capture requires a clone-local Git common directory",
+                    "Windows capture requires a clone-local Git common directory",
                 ));
             }
             repository.validate_live()?;

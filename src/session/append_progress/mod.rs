@@ -74,7 +74,7 @@ mod enrollment;
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod inspector_fixture;
 #[cfg(test)]
 mod test_fixture;

@@ -43,9 +43,16 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
         ));
     }
     let repo = crate::git::git_worktree_root(options.capture.repo())?;
-    let store = crate::paths::CommonDirPaths::resolve(&repo)?
-        .store_dir()
-        .to_path_buf();
+    #[cfg(target_os = "macos")]
+    let admission_repo = repo.as_path();
+    #[cfg(windows)]
+    let admission_repo = options.capture.repo();
+    let store = crate::paths::CommonDirPaths::resolve(&repo)?.store_dir();
+    // Git may return a DOS path while the retained NTFS root uses a verbatim path.
+    #[cfg(windows)]
+    let store = store
+        .canonicalize()
+        .map_err(|error| io_error("resolve replacement store", &store, error))?;
     let plan_path = operation_plan_path(&store, &options.operation_id);
     let existing = plan_path
         .try_exists()
@@ -56,7 +63,7 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
         None
     } else {
         Some(capture_anchor(
-            &repo,
+            admission_repo,
             writer_from_options(&repo, options.capture.actor_id())
                 .actor_id
                 .as_str(),
@@ -64,13 +71,15 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
         )?)
     };
     let consumer = Consumer::begin(
-        &repo,
+        admission_repo,
         options.capture.signing().required_progress_signer()?,
         writer_from_options(&repo, options.capture.actor_id()),
     )?;
     if consumer.store_dir() != store {
         return Err(invalid_input("replacement store changed"));
     }
+    #[cfg(windows)]
+    let consumer = consumer.with_preparation_directories(true)?;
     let material = prepare_capture_material(&repo, &options.capture)?;
     if material.fingerprint.revision_id == cursor.revision.revision_id {
         return Err(invalid_input(

@@ -338,8 +338,8 @@ source/caller review and separately admitted dependency, target and capacity rea
 
 ### Experimental repository-backed capture on Windows
 
-The private Windows Change entry admits initial capture on a disposable, clone-local Git
-repository on fixed local NTFS. Pass the worktree root as the repository. Provision
+The private Windows Change entry supports initial capture and single-predecessor replacement
+on a disposable, clone-local Git repository on fixed local NTFS. Pass the worktree root as the repository. Provision
 the empty store at the resolved Git common
 directory's `pointbreak` child with the enrolled store's protected owner DACL. The
 command uses the existing owned-process, authority-lock, enrollment and append path.
@@ -347,7 +347,9 @@ The experimental Inspector data process uses the existing clone lock to read the
 physical repository. On a newly captured store, an ordinary current read returns a
 retryable projection error. The operator can use Inspector’s recovery action to build
 and publish the projection. The Windows current-read test checks the captured Revision
-and artifact through the rendered Current Revision control after reload.
+and artifact through the rendered Current Revision control after reload. The focused replacement
+test stops after B's first presence proof, retries the original plan, then opens both exact
+Revision views. It checks that B is the sole current Revision and A retains its signed observation.
 
 * Acquire the stable lock in the physical Git common directory. Retain the ancestry,
   common directory, lock, worktree and store handles. Validate volume and file IDs,

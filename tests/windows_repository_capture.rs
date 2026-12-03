@@ -12,6 +12,8 @@ use sha2::{Digest as _, Sha256};
 
 #[path = "support/owned_capture_ledger.rs"]
 mod owned_capture_ledger;
+#[path = "support/windows_replacement.rs"]
+mod replacement;
 
 struct Fixture {
     repo: PathBuf,
@@ -23,9 +25,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn run(&self, name: &str, mode: &str, capture: bool, exit: i32) -> String {
-        let stdout = self.evidence.join(format!("{name}.stdout"));
-        let stderr = self.evidence.join(format!("{name}.stderr"));
+    fn command(&self, executable: &Path) -> Command {
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         let path = std::env::join_paths([
             self.git.parent().unwrap(),
@@ -33,7 +33,7 @@ impl Fixture {
             &system,
         ])
         .unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pointbreak"));
+        let mut cmd = Command::new(executable);
         cmd.env_clear()
             .env("SystemRoot", &system)
             .env("WINDIR", &system)
@@ -48,8 +48,17 @@ impl Fixture {
             .env("POINTBREAK_DERIVED_ACCESS", self.profile)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.home.join("empty.gitconfig"))
-            .current_dir(&self.repo)
-            .args(["__owned-change-v1", &"1".repeat(64), mode, "change"])
+            .current_dir(&self.repo);
+        cmd
+    }
+
+    fn product(&self) -> Command {
+        self.command(Path::new(env!("CARGO_BIN_EXE_pointbreak")))
+    }
+
+    fn run(&self, name: &str, mode: &str, capture: bool, exit: i32) -> String {
+        let mut cmd = self.product();
+        cmd.args(["__owned-change-v1", &"1".repeat(64), mode, "change"])
             .arg(if capture { "capture" } else { "create" })
             .arg("--repo")
             .arg(&self.repo)
@@ -72,15 +81,34 @@ impl Fixture {
                 "NTFS interrupted initial capture",
             ]);
         }
-        let mut child = cmd
-            .arg("--sign-key")
+        cmd.arg("--sign-key")
             .arg(&self.key)
-            .args(["--format", "json"])
-            .stdin(Stdio::null())
+            .args(["--format", "json"]);
+        self.execute(name, cmd, None, exit)
+    }
+
+    fn execute(&self, name: &str, mut cmd: Command, input: Option<&Value>, exit: i32) -> String {
+        use std::io::Write as _;
+        let stdout = self.evidence.join(format!("{name}.stdout"));
+        let stderr = self.evidence.join(format!("{name}.stderr"));
+        let mut child = cmd
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(File::create_new(&stdout).unwrap())
             .stderr(File::create_new(&stderr).unwrap())
             .spawn()
             .unwrap();
+        if let Some(input) = input {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&serde_json::to_vec(input).unwrap())
+                .unwrap();
+        }
         let deadline = Instant::now() + Duration::from_secs(90);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {

@@ -212,3 +212,8 @@ clicks the recovery action in a fresh Edge profile, and checks the visible curre
 Revision against the signed capture. The assigned fixture holds the response bodies,
 Inspector screenshot and exact Revision result. The separate `-BrowserProbe` mode
 checks Edge against a blank page during launcher preparation.
+
+The focused Windows replacement case interrupts the first B append, retries the original signed
+operation and checks both Revision views after explicit recovery. Its evidence directory contains
+the ledger snapshots, exact A and B responses and screenshots. The launcher binds the ignored
+fixture signer from the same feature-enabled libtest through `POINTBREAK_CONSUMER_LIBTEST`.

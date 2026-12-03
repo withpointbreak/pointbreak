@@ -1,7 +1,6 @@
 //! Experimental capture under the binary's whole-command owner.
 //! The immutable operation plan is recovery state; C4 remains the sole publisher.
 use super::*;
-#[cfg(target_os = "macos")]
 mod replacement;
 use crate::model::{EngagementType, ReviewTargetRef, TargetRef};
 use crate::session::append_progress::consumer::{Consumer, ConsumerAcknowledgement};
@@ -24,12 +23,7 @@ pub fn capture_owned_change_revision(options: ChangeCaptureOptions) -> Result<se
         &options.transition,
         ChangeCaptureTransitionV1::Advance { .. }
     ) {
-        #[cfg(target_os = "macos")]
         return replacement::capture(options);
-        #[cfg(windows)]
-        return Err(invalid_input(
-            "Windows enrolled capture currently admits an initial Revision only",
-        ));
     }
     validate_operation_id(&options.operation_id)?;
     let descriptor = initial_descriptor(&options)?;
