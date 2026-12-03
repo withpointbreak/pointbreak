@@ -121,18 +121,36 @@ fn cosign(key: &std::path::Path, target: &ShoreEvent, ordinal: usize) -> ShoreEv
 #[test]
 #[ignore = "requires a disposable enrolled capture and its signing key"]
 fn sign_captured_observation() {
+    write_captured_observation(
+        "capture-a.json",
+        "observation.json",
+        "Verify the checksum on revision A",
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a disposable enrolled parallel capture and its signing key"]
+fn sign_captured_peer_observation() {
+    write_captured_observation(
+        "capture-b.json",
+        "observation-b.json",
+        "Verify the independent checksum on revision B",
+    );
+}
+
+fn write_captured_observation(input_name: &str, output_name: &str, title: &str) {
     use crate::session::workflow::observation::add::{ObservationIdMaterial, build_observation_id};
     let parent = PathBuf::from(std::env::var_os("POINTBREAK_CONSUMER_FIXTURE").unwrap());
     assert_eq!(std::fs::canonicalize(&parent).unwrap(), parent);
     let input: Value =
-        serde_json::from_slice(&std::fs::read(parent.join("capture-a.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(parent.join(input_name)).unwrap()).unwrap();
     let revision: RevisionId =
         serde_json::from_value(input["revision"]["revisionId"].clone()).unwrap();
     let track = TrackId::new("agent:inspector-fixture");
     let target = ReviewTargetRef::Revision {
         revision_id: revision.clone(),
     };
-    let title = "Verify the checksum on revision A";
     let id = build_observation_id(ObservationIdMaterial {
         track_id: &track,
         target: &target,
@@ -171,7 +189,7 @@ fn sign_captured_observation() {
         },
         1,
     );
-    std::fs::File::create_new(parent.join("observation.json"))
+    std::fs::File::create_new(parent.join(output_name))
         .unwrap()
         .write_all(&serde_json::to_vec_pretty(&event).unwrap())
         .unwrap();

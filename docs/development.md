@@ -319,6 +319,13 @@ Revision to the Change. The signed plan contains a proposal and a membership ass
 An interrupted retry must use the original intent and source. After explicit recovery,
 Inspector offers each current Revision with its own captured artifact and review evidence.
 
+On macOS, consolidate current Revisions with `--advance replace`. The cursor selects the
+first predecessor. Name each additional predecessor with `--predecessor <revision-id>` and
+its matching `--predecessor-artifact-hash <hash>`. The signed plan binds the exact predecessor
+set and records one supersession per distinct predecessor in canonical order. Retry with
+the same cursor, operation and captured content. After recovery, only the named predecessors
+have been superseded. Their review evidence stays on the original exact Revisions.
+
 The private stderr `private-change-ack:` diagnostic reports the actual authority outcome,
 append settlement and derived availability. The public Change operation receipt is unchanged.
 No derived token is emitted by this consumer; strict readers, legacy coordinators and

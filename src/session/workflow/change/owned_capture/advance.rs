@@ -1,4 +1,4 @@
-//! Parallel capture and single-predecessor replacement at a signed admission boundary.
+//! Capture advances at a signed admission boundary.
 use super::*;
 use crate::session::append_progress::consumer::{CaptureAnchor, capture_anchor};
 
@@ -32,20 +32,26 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
     else {
         return Err(invalid_input("capture advance required"));
     };
-    if !additional_predecessors.is_empty() {
-        return Err(invalid_input(
-            "owned capture does not support additional predecessors",
-        ));
-    }
-    let (schema, request_domain) = match advance {
-        ChangeAdvanceV1::Replace => (
+    let consolidation = !additional_predecessors.is_empty();
+    let (schema, request_domain) = match (advance, consolidation) {
+        (ChangeAdvanceV1::Replace, false) => (
             "pointbreak.owned-replacement-plan.v1",
             "owned_replace_capture_v1",
         ),
-        ChangeAdvanceV1::Parallel => (
+        (ChangeAdvanceV1::Parallel, false) => (
             "pointbreak.owned-parallel-plan.v1",
             "owned_parallel_capture_v1",
         ),
+        #[cfg(target_os = "macos")]
+        (ChangeAdvanceV1::Replace, true) => (
+            "pointbreak.owned-consolidation-plan.v1",
+            "owned_consolidation_capture_v1",
+        ),
+        _ => {
+            return Err(invalid_input(
+                "additional predecessors require macOS owned replacement",
+            ));
+        }
     };
     let cursor = crate::session::ReviewCursorV1::decode_token(review_cursor)?;
     if cursor.source_binding != crate::session::ReviewSourceBindingV1::Captured
@@ -56,10 +62,30 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
             "owned advance requires an exact captured current Revision",
         ));
     }
-    if *advance == ChangeAdvanceV1::Replace && cursor.selected_current_revisions.len() != 1 {
-        return Err(invalid_input(
-            "owned replacement requires one current Revision",
-        ));
+    let mut predecessors = Vec::new();
+    if *advance == ChangeAdvanceV1::Replace {
+        predecessors.push(cursor.revision.clone());
+        for predecessor in additional_predecessors {
+            if cursor
+                .selected_current_revisions
+                .binary_search(predecessor)
+                .is_err()
+            {
+                return Err(invalid_input(
+                    "every consolidation predecessor must be an exact current member",
+                ));
+            }
+            predecessors.push(predecessor.clone());
+        }
+        predecessors.sort();
+        predecessors.dedup();
+        if predecessors.len() == 1
+            && (consolidation || cursor.selected_current_revisions.len() != 1)
+        {
+            return Err(invalid_input(
+                "owned replacement requires one current Revision or distinct explicit predecessors",
+            ));
+        }
     }
     let repo = crate::git::git_worktree_root(options.capture.repo())?;
     #[cfg(target_os = "macos")]
@@ -100,16 +126,23 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
     #[cfg(windows)]
     let consumer = consumer.with_preparation_directories(true)?;
     let material = prepare_capture_material(&repo, &options.capture)?;
-    if material.fingerprint.revision_id == cursor.revision.revision_id {
+    if material.fingerprint.revision_id == cursor.revision.revision_id
+        || (consolidation
+            && predecessors
+                .iter()
+                .any(|r| r.revision_id == material.fingerprint.revision_id))
+    {
         return Err(invalid_input(
             "capture produced no new Revision; keep the existing exact cursor",
         ));
     }
-    let request_hash = operation_request_hash(
-        request_domain,
-        &options.operation_id,
-        &serde_json::json!({"capture":options.capture.operation_material(),"cursor":review_cursor}),
-    )?;
+    // Existing replacement and parallel operations must keep their original request hash.
+    let mut inputs =
+        serde_json::json!({"capture":options.capture.operation_material(),"cursor":review_cursor});
+    if consolidation {
+        inputs["predecessors"] = serde_json::to_value(&predecessors)?;
+    }
+    let request_hash = operation_request_hash(request_domain, &options.operation_id, &inputs)?;
     let retained = if existing {
         let bytes = fs::read(&plan_path)
             .map_err(|error| io_error("read advance plan", &plan_path, error))?;
@@ -140,7 +173,7 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
             .occurred_at
             .clone();
         let expected = build_advance_plan(
-            *advance,
+            &predecessors,
             &options,
             &material,
             &cursor,
@@ -161,7 +194,7 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
         retained
     } else {
         let plan = build_advance_plan(
-            *advance,
+            &predecessors,
             &options,
             &material,
             &cursor,
@@ -201,7 +234,7 @@ pub(super) fn capture(options: ChangeCaptureOptions) -> Result<serde_json::Value
 }
 
 fn build_advance_plan(
-    advance: ChangeAdvanceV1,
+    predecessors: &[RevisionRefV1],
     options: &ChangeCaptureOptions,
     material: &PreparedCaptureMaterial,
     cursor: &crate::session::ReviewCursorV1,
@@ -235,18 +268,19 @@ fn build_advance_plan(
             signing,
         )?,
     ];
-    if advance == ChangeAdvanceV1::Replace {
+    for (index, predecessor) in predecessors.iter().enumerate() {
+        let step = format!("relation-assertion-{index}");
         events.push(operation_event(
             &options.operation_id,
-            "relation-assertion-0",
+            &step,
             build_revision_relation_asserted(
                 &cursor.change_id,
                 revision.clone(),
-                cursor.revision.clone(),
-                operation_nonce(&options.operation_id, "relation-assertion-0")?,
+                predecessor.clone(),
+                operation_nonce(&options.operation_id, &step)?,
             )?,
-            writer,
-            occurred_at,
+            writer.clone(),
+            occurred_at.clone(),
             signing,
         )?);
     }

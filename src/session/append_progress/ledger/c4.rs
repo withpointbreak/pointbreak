@@ -1198,7 +1198,7 @@ pub(in crate::session::append_progress) fn admit(
     Ok(())
 }
 
-/// Constant-size capture advance proof under the existing publication lock. No
+/// Verify the named plan’s receipt prefix under the existing publication lock. No
 /// history census, derived repair or obligation settlement occurs here.
 #[cfg(any(target_os = "macos", windows))]
 pub(in crate::session::append_progress) fn validate_capture_prefix(
@@ -1215,14 +1215,11 @@ pub(in crate::session::append_progress) fn validate_capture_prefix(
     };
     // The caller reconstructs the full plan from the signed admission and exact
     // intent. Check its closed event sequence before reading any ledger receipts.
-    let kinds = || events.iter().map(|event| event.event_type);
-    let replacement = [
-        WorkObjectProposed,
-        ChangeMembershipAsserted,
-        ChangeRevisionRelationAsserted,
-    ];
-    let parallel = [WorkObjectProposed, ChangeMembershipAsserted];
-    let supported = kinds().eq(replacement) || kinds().eq(parallel);
+    let mut kinds = events.iter().map(|event| event.event_type);
+    let supported = kinds.next() == Some(WorkObjectProposed)
+        && kinds.next() == Some(ChangeMembershipAsserted)
+        && (cfg!(target_os = "macos") || kinds.len() <= 1)
+        && kinds.all(|kind| kind == ChangeRevisionRelationAsserted);
     if !supported || !hash64(&anchor.prefix) {
         return Err(fail("invalid capture advance plan boundary"));
     }
@@ -1275,7 +1272,7 @@ pub(in crate::session::append_progress) fn validate_capture_prefix(
         }
         state = Some(snapshot.state);
     }
-    let state = state.ok_or_else(|| fail("empty replacement"))?;
+    let state = state.ok_or_else(|| fail("empty capture advance"))?;
     // Exact completed retries may outlive later completed work, but never settle
     // an unrelated pending obligation as an incidental duplicate append.
     if !missing {

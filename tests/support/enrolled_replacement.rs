@@ -20,6 +20,22 @@ fn read_cursor(home: &Path, repo: &Path, a: &Value) -> String {
 }
 
 fn advance_args(repo: &Path, key: &Path, op: &str, cursor: &str, intent: &str) -> Vec<String> {
+    let summary = if intent == "replace" {
+        "replacement B"
+    } else {
+        "parallel B"
+    };
+    advance_with_summary(repo, key, op, cursor, intent, summary)
+}
+
+fn advance_with_summary(
+    repo: &Path,
+    key: &Path,
+    op: &str,
+    cursor: &str,
+    intent: &str,
+    summary: &str,
+) -> Vec<String> {
     vec![
         "change".into(),
         "capture".into(),
@@ -33,12 +49,7 @@ fn advance_args(repo: &Path, key: &Path, op: &str, cursor: &str, intent: &str) -
         intent.into(),
         "--include-untracked".into(),
         "--summary".into(),
-        if intent == "replace" {
-            "replacement B"
-        } else {
-            "parallel B"
-        }
-        .into(),
+        summary.into(),
         "--sign-key".into(),
         key.display().to_string(),
         "--format".into(),
@@ -58,8 +69,29 @@ fn capture_a(repo: &Path, key: &Path, home: &Path) -> Value {
 }
 
 fn observe_a(case: &Path, home: &Path, store: &Path, a: &Value) -> Value {
+    observe(case, home, store, a, false)
+}
+
+fn observe(case: &Path, home: &Path, store: &Path, a: &Value, peer: bool) -> Value {
+    let (input, signer, output, receipt_name, attempt) = if peer {
+        (
+            "capture-b.json",
+            "sign_captured_peer_observation",
+            "observation-b.json",
+            "observation-b-receipt.json",
+            "d",
+        )
+    } else {
+        (
+            "capture-a.json",
+            "sign_captured_observation",
+            "observation.json",
+            "observation-receipt.json",
+            "e",
+        )
+    };
     use sha2::{Digest as _, Sha256};
-    save(case.join("capture-a.json"), a);
+    save(case.join(input), a);
     let library = PathBuf::from(std::env::var_os("POINTBREAK_CONSUMER_LIBTEST").unwrap());
     assert_eq!(
         format!("{:x}", Sha256::digest(std::fs::read(&library).unwrap())),
@@ -71,7 +103,7 @@ fn observe_a(case: &Path, home: &Path, store: &Path, a: &Value) -> Value {
         .env("POINTBREAK_CONSUMER_FIXTURE", case)
         .args([
             "--exact",
-            "session::append_progress::inspector_fixture::sign_captured_observation",
+            &format!("session::append_progress::inspector_fixture::{signer}"),
             "--ignored",
         ])
         .output()
@@ -81,8 +113,7 @@ fn observe_a(case: &Path, home: &Path, store: &Path, a: &Value) -> Value {
             && String::from_utf8_lossy(&signed.stdout).contains("1 passed; 0 failed"),
         "{signed:?}"
     );
-    let event: Value =
-        serde_json::from_slice(&std::fs::read(case.join("observation.json")).unwrap()).unwrap();
+    let event: Value = serde_json::from_slice(&std::fs::read(case.join(output)).unwrap()).unwrap();
     assert_eq!(
         event["payload"]["target"]["revisionId"],
         a["revision"]["revisionId"]
@@ -92,12 +123,12 @@ fn observe_a(case: &Path, home: &Path, store: &Path, a: &Value) -> Value {
         "__owned-append-v1",
         json!({
             "version":1,"root":store,"requestId":"1".repeat(64),"enrollmentActor":"actor:consumer-test",
-            "operation":{"kind":"append","attemptId":"e".repeat(64),"event":event}
+            "operation":{"kind":"append","attemptId":attempt.repeat(64),"event":event}
         }),
     ));
     assert_eq!(receipt["finalized"], true);
     assert_eq!(receipt["outcome"], "created");
-    save(case.join("observation-receipt.json"), &receipt);
+    save(case.join(receipt_name), &receipt);
     event
 }
 
@@ -363,3 +394,6 @@ fn completed_retry_distinguishes_later_work_from_pending_work() {
     );
     assert_eq!(files(&store.join("events")), immutable);
 }
+
+#[path = "enrolled_consolidation.rs"]
+mod consolidation;
