@@ -942,6 +942,43 @@ impl<'a> RetainedEvidence<'a> {
             Err(refuse("unsupported journal observation"))
         }
     }
+    #[cfg(windows)]
+    fn events_handle(&self) -> Result<&std::fs::File> {
+        self.members
+            .iter()
+            .find(|m| m.role == EvidenceRole::Events)
+            .and_then(RetainedMember::file)
+            .ok_or_else(|| refuse("events evidence"))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn verify_prefix(
+        &self,
+        fence: &super::read::ProgressReadFence,
+    ) -> Result<crate::session::store::backend::ntfs_journal::fixed_target::VerifiedInterval> {
+        self.validate_live()?;
+        self.journal.borrow().verify_prefix(
+            self.events_handle()?,
+            fence.native_stamp(),
+            &super::audit::JournalWork,
+        )
+    }
+
+    #[cfg(windows)]
+    pub(super) fn verify_suffix(
+        &self,
+        stamp: &crate::session::store::backend::JournalChangeStamp,
+        interval: &crate::session::store::backend::ntfs_journal::fixed_target::VerifiedInterval,
+    ) -> Result<crate::session::store::backend::JournalChangeCheck> {
+        self.validate_live()?;
+        self.journal.borrow().verify_read(
+            self.events_handle()?,
+            stamp,
+            Some(interval),
+            &super::audit::JournalWork,
+        )
+    }
+
     pub(super) fn journal_check(
         &self,
         before: &crate::session::store::backend::JournalChangeStamp,
@@ -949,15 +986,22 @@ impl<'a> RetainedEvidence<'a> {
         self.validate_live()?;
         #[cfg(windows)]
         {
-            let events = self
-                .members
-                .iter()
-                .find(|m| m.role == EvidenceRole::Events)
-                .ok_or_else(|| refuse("events evidence"))?;
-            self.journal.borrow_mut().changes_since(
-                events.file().ok_or_else(|| refuse("events absent"))?,
-                before,
-            )
+            if matches!(
+                self.target,
+                SqlTarget::CompletedLedger
+                    | SqlTarget::PublishedProjection(_)
+                    | SqlTarget::StagingProjection { .. }
+            ) {
+                return self.journal.borrow().verify_read(
+                    self.events_handle()?,
+                    before,
+                    None,
+                    &super::audit::JournalWork,
+                );
+            }
+            self.journal
+                .borrow_mut()
+                .changes_since(self.events_handle()?, before)
         }
         #[cfg(not(windows))]
         {

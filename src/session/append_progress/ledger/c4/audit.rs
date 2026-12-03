@@ -210,9 +210,13 @@ pub(in crate::session) fn completed_rebuild_inputs(
         return Err(fail("completed rebuild requires invocation budget"));
     }
     let evidence = RetainedEvidence::capture_rebuild_read(context, layout, authority, rebuild)?;
-    let (fence, (prefix, receipts)) = completed_scope(evidence, |db, snapshot, inputs| {
-        read_prefix_inner(db, inputs, snapshot, &snapshot.state.native, true)
-    })?;
+    let (fence, (prefix, receipts), _) = completed_scope(
+        evidence,
+        |_, _| Ok(context.history.clone()),
+        |db, snapshot, inputs| {
+            read_prefix_inner(db, inputs, snapshot, &snapshot.state.native, true)
+        },
+    )?;
     // All SQL is explicitly finished before opening native event/content N.
     let mut inventory = Inventory::scan_inner(context.store_dir(), true)?;
     if inventory.stored != prefix.expected {
@@ -267,9 +271,10 @@ pub(in crate::session) fn completed_rebuild_inputs(
     drop(entries);
     drop(inventory);
     authority.validate_physical_root(context.store_dir())?;
-    let after = observe_completed(RetainedEvidence::capture_rebuild_read(
-        context, layout, authority, rebuild,
-    )?)?;
+    let after = observe_completed(
+        RetainedEvidence::capture_rebuild_read(context, layout, authority, rebuild)?,
+        &context.history,
+    )?;
     if after != fence {
         return Err(fail("authority changed during completed rebuild census"));
     }

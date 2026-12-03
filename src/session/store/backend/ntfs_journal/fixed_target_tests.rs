@@ -326,3 +326,50 @@ fn retained_handle_separates_the_verified_prefix_from_a_transient_event_suffix()
     }
     assert!(suffix.work().records > 0);
 }
+
+#[test]
+fn recovered_suffix_keeps_original_retention_and_checks_work_on_failure() {
+    use super::fixed_target::JournalBudget;
+    #[derive(Default)]
+    struct Charges {
+        records: Cell<u64>,
+    }
+    impl JournalBudget for Charges {
+        fn remaining(&self) -> Result<(u64, u64)> {
+            Ok((u64::MAX, u64::MAX))
+        }
+        fn checkpoint(&self) -> Result<()> {
+            Ok(())
+        }
+        fn account(&self, _: u64, records: u64) -> Result<()> {
+            self.records.set(self.records.get() + records);
+            Ok(())
+        }
+    }
+    let budget = Charges::default();
+    let mut pages = Pages::new(181);
+    let prefix = FixedTargetReader::begin(&mut pages, &cursor(11, 7), u64::MAX, u64::MAX)
+        .unwrap()
+        .prove(&budget)
+        .unwrap();
+    assert_eq!(budget.records.get(), 18);
+    let mut suffix = Pages::new(192);
+    let mut reader = FixedTargetReader::suffix(&mut suffix, &prefix, u64::MAX, u64::MAX).unwrap();
+    assert_eq!(
+        reader.check_suffix(&prefix, &budget).unwrap(),
+        Step::Complete(cursor(11, 192))
+    );
+    assert_eq!(suffix.requests, [181, 191]);
+    assert_eq!(budget.records.get(), 20);
+    for (head, floor) in [(191, 0), (193, 8)] {
+        let mut bad = Pages::new(head);
+        bad.head_updates.push((0, cursor(11, head), floor));
+        assert!(FixedTargetReader::suffix(&mut bad, &prefix, u64::MAX, u64::MAX).is_err());
+        assert!(bad.requests.is_empty());
+    }
+    let mut invalid = Pages::new(192);
+    invalid.first_page = Some(page(192, &[record(3, 40, 181, "")]));
+    let mut reader = FixedTargetReader::suffix(&mut invalid, &prefix, u64::MAX, u64::MAX).unwrap();
+    assert!(reader.check_suffix(&prefix, &budget).is_err());
+    assert_eq!(budget.records.get(), 21);
+}

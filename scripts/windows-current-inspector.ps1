@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1 driver for the ignored NTFS current-read integration test.
 param(
     [string]$BrowserProbe,
-    [ValidateSet('EventChild','VolumeActivity')][string]$ContinuityControl
+    [ValidateSet('EventChild','VolumeActivity','RecoverVolume','RecoverEvent')][string]$ContinuityControl
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -18,6 +18,7 @@ $browser = $null
 $socket = $null
 $token = ''
 $seq = 0
+$caseCompleted = $false
 $utf8 = [Text.UTF8Encoding]::new($false)
 function Require($condition, [string]$message) { if (-not $condition) { throw $message } }
 function Save([string]$name, $value) {
@@ -95,8 +96,32 @@ function CheckContinuity([string]$control) {
     $bytes=[long]$counts.Groups[1].Value
     $records=[long]$counts.Groups[2].Value
     Require ($bytes -gt 0 -and $bytes -le 1MB -and $records -gt 0 -and $records -le 17476) 'Invalid bounded scan counts'
-    if ($control -ceq 'VolumeActivity') { Require ($bytes + 64KB -gt 1MB) 'Byte limit reported with capacity for another page' }
+    if ($control -cne 'EventChild') { Require ($bytes + 64KB -gt 1MB) 'Byte limit reported with capacity for another page' }
     Write-Output ("PASS "+$control+" (HTTP 503): "+$message)
+    if ($control -ceq 'RecoverEvent') {
+        # The exact read exhausted its ordinary budget before this transient change.
+        $probe=Join-Path $store 'events\recovery-transient.tmp'
+        [IO.File]::Open($probe,'CreateNew','Write','None').Dispose()
+        [IO.File]::Delete($probe)
+        $previous=@(Get-ChildItem -File -LiteralPath $publications)[0]
+        $previousHash=(Get-FileHash -LiteralPath $previous.FullName).Hash
+        $retry=Fetch ($origin+'/api/derived-access/retry') $token ([Net.Http.HttpMethod]::Post)
+        Require ($retry.status -eq 200) 'Recovery control was refused'
+        $watch.Restart()
+        do {
+            $result=Fetch ($origin+'/api/derived-access/status') $token
+            if ($result.body.child.lastCompletedKind -ceq 'rebuild' -and $result.body.child.lastCompletedOutcome -ceq 'failed') { break }
+            Start-Sleep -Milliseconds 150
+        } while ($watch.Elapsed.TotalSeconds -lt 60)
+        Save 'refused-recovery-status.json' $result
+        Require ($result.body.child.detail -like '*NTFS recovery found an event-directory change*') 'Expected explicit event-directory refusal'
+        Require (@(Get-ChildItem -File -LiteralPath $publications).Count -eq 1 -and (Get-FileHash -LiteralPath $previous.FullName).Hash -ceq $previousHash) 'Refused recovery altered the publication'
+        $blocked=Fetch $exact $token
+        Save 'exact-after-refused-recovery.json' $blocked
+        Require ($blocked.status -eq 503 -and $blocked.body.code -ceq 'projection_unstable') 'Current read accepted after refused recovery'
+        Write-Output 'PASS transient event refused recovery and preserved the original publication'
+    }
+
 }
 function DevTools([string]$method, $params=@{}) {
     $script:seq += 1
@@ -201,8 +226,9 @@ try {
         Require ($before.status -eq 503 -and $before.body.schema -ceq 'pointbreak.inspect-change-projection-error' -and $before.body.code -ceq 'projection_unstable' -and $before.body.retryable -eq $true -and $before.body.message -match 'projection absent; explicit rebuild required') 'Expected a retryable projection-absent response; see before-recovery.json'
         foreach ($path in @('derived','.pointbreak-derived','derived.rebuild.lock')) { Require (-not (Test-Path -LiteralPath (Join-Path $store $path))) 'Current read created recovery state' }
         Write-Output 'PASS before explicit recovery: HTTP 503 projection_unstable, projection absent'
-        if ($ContinuityControl) {
+        if ($ContinuityControl -and $ContinuityControl -cne 'RecoverVolume') {
             CheckContinuity $ContinuityControl
+            $caseCompleted=$true
             return
         }
     }
@@ -231,9 +257,28 @@ try {
         Write-Output 'READY Edge DOM and screenshot on a fresh blank profile'
     } else {
         $route='/#/changes/'+[uri]::EscapeDataString($capture.changeId)
-        $null=DevTools 'Page.navigate' @{url=($origin+$route+'?token='+[uri]::EscapeDataString($token))}
+        $recoverVolume=$ContinuityControl -ceq 'RecoverVolume'
+        $publications=Join-Path $store 'derived\publications'
+        $expectedPublications=1
+        $selection=$route
+        $separator='?'
+        if ($recoverVolume) {
+            CheckContinuity 'RecoverVolume'
+            $original=@(Get-ChildItem -File -LiteralPath $publications)[0]
+            $originalHash=(Get-FileHash -LiteralPath $original.FullName).Hash
+            $firstStamp=(Get-Content -Raw -LiteralPath (Join-Path $evidence 'exact-with-unrelated-activity.json') | ConvertFrom-Json).body.projectionStamp
+            $expectedPublications=2
+            $selection=$route+'/revisions/'+[uri]::EscapeDataString($capture.revision.revisionId)+'?artifactHash='+[uri]::EscapeDataString($capture.revision.objectArtifactContentHash)
+            $separator='&'
+        }
+        $null=DevTools 'Page.navigate' @{url=($origin+$selection+$separator+'token='+[uri]::EscapeDataString($token))}
+
         WaitPage 'document.querySelector("#derived-access-retry")?.getBoundingClientRect().width > 0 && !document.querySelector("#derived-access-retry").disabled && !location.hash.includes("token=")' 'Recovery action unavailable'
-        Require (-not (Test-Path -LiteralPath (Join-Path $store 'derived'))) 'Inspector initialized the projection before the explicit action'
+        if ($recoverVolume) {
+            Require ((Evaluate 'location.hash') -ceq $selection.Substring(1)) 'Selected Revision route was lost before recovery'
+        } else {
+            Require (-not (Test-Path -LiteralPath (Join-Path $store 'derived'))) 'Inspector initialized the projection before the explicit action'
+        }
         # Count the actual HTTP POST from the recovery button.
         $null=Evaluate @'
 (() => {
@@ -256,13 +301,13 @@ try {
         $watch=[Diagnostics.Stopwatch]::StartNew()
         $publications=Join-Path $store 'derived\publications'
         do {
-            if ((Test-Path -LiteralPath $publications) -and @(Get-ChildItem -File -LiteralPath $publications).Count -eq 1) { break }
+            if ((Test-Path -LiteralPath $publications) -and @(Get-ChildItem -File -LiteralPath $publications).Count -eq $expectedPublications) { break }
             Start-Sleep -Milliseconds 200
         } while ($watch.Elapsed.TotalSeconds -lt 90)
         Save 'recovery-status.json' (Fetch ($origin+'/api/derived-access/status') $token)
         $after=Fetch ($origin+$changes) $token
         Save 'after-recovery.json' $after
-        Require ((Test-Path -LiteralPath $publications) -and @(Get-ChildItem -File -LiteralPath $publications).Count -eq 1) 'Explicit recovery did not publish one generation; see inspector.stderr'
+        Require ((Test-Path -LiteralPath $publications) -and @(Get-ChildItem -File -LiteralPath $publications).Count -eq $expectedPublications) 'Explicit recovery did not publish one generation; see inspector.stderr'
         Require ($after.status -eq 200) 'Published generation could not serve the Changes read; see after-recovery.json'
         $selected=@($after.body.changes | Where-Object { $_.changeId -ceq $capture.changeId })
         Require ($selected.Count -eq 1) 'Captured Change absent from recovered page'
@@ -270,6 +315,27 @@ try {
         Require ($refs.Count -eq 1 -and $refs[0].revisionId -ceq $capture.revision.revisionId -and $refs[0].objectArtifactContentHash -ceq $capture.revision.objectArtifactContentHash) 'Current Revision differs from signed capture'
         $posts=Evaluate 'window.__ntfsRecovery.length'
         Require ($posts -eq 1) 'Expected one explicit recovery request'
+        if ($recoverVolume) {
+            Require ((Get-FileHash -LiteralPath $original.FullName).Hash -ceq $originalHash) 'Original publication changed'
+            $new=@(Get-ChildItem -File -LiteralPath $publications | Where-Object { $_.Name -cne $original.Name })
+            Require ($new.Count -eq 1) 'Expected exactly one new publication'
+            $published=Get-Content -Raw -LiteralPath $new[0].FullName | ConvertFrom-Json
+            Require ($after.body.projectionStamp -cne $firstStamp) 'Recovered read reused the older generation stamp'
+            $exact=$origin+'/api/v2/changes/'+[uri]::EscapeDataString($capture.changeId)+'/revisions/'+[uri]::EscapeDataString($capture.revision.revisionId)+'?artifactHash='+[uri]::EscapeDataString($capture.revision.objectArtifactContentHash)
+            $detail=Fetch $exact $token
+            Save 'recovered-exact-detail.json' $detail
+            Require ($detail.status -eq 200 -and $detail.body.projectionStamp -ceq $after.body.projectionStamp -and $detail.body.changeId -ceq $capture.changeId -and $detail.body.revision.revisionId -ceq $capture.revision.revisionId -and $detail.body.revision.objectArtifactContentHash -ceq $capture.revision.objectArtifactContentHash -and $detail.body.revisionCurrency -ceq 'current') 'Recovered exact detail did not match signed capture'
+            $status=Fetch ($origin+'/api/derived-access/status') $token
+            Save 'published-generation.json' $published
+            Require ($status.body.generationId -ceq $published.generationId) 'Changes read did not use the new generation'
+            $selectedKey=ConvertTo-Json -Compress -InputObject ($selection.Substring(1)+':'+$after.body.projectionStamp)
+            $reading="location.hash === "+(ConvertTo-Json -Compress -InputObject $selection.Substring(1))+" && document.querySelector('#detail-body')?.dataset.changeReadingKey === "+$selectedKey
+            WaitPage $reading 'Recovery did not restore the selected exact Revision'
+            $null=Evaluate 'window.__beforeReload=true'
+            $null=DevTools 'Page.reload'
+            WaitPage ("!window.__beforeReload && "+$reading) 'Reload did not restore the exact Revision'
+            $null=DevTools 'Page.navigate' @{url=($origin+$route)}
+        }
         $null=DevTools 'Page.reload'
         WaitPage 'typeof window.__ntfsRecovery === "undefined" && document.querySelectorAll("#detail-body .detail-current-revisions button").length === 1' 'Inspector did not render one current Revision'
         $dom=Evaluate @'
@@ -288,6 +354,7 @@ try {
         $key='#/changes/'+[uri]::EscapeDataString($capture.changeId)+'/revisions/'+[uri]::EscapeDataString($dom.revisionId)+'?artifactHash='+[uri]::EscapeDataString($dom.artifactHash)+':'+$after.body.projectionStamp
         WaitPage ("document.querySelector('#detail-body')?.dataset.changeReadingKey === "+(ConvertTo-Json -InputObject $key -Compress)) 'Exact Revision view did not bind the captured artifact'
         Save 'inspector-result.json' ([ordered]@{changeId=$dom.changeId;revisionId=$dom.revisionId;artifactHash=$dom.artifactHash;currentChoices=$refs.Count;label=$dom.label;beforeRecovery=@{httpStatus=$before.status;code=$before.body.code;message=$before.body.message};recoveryPosts=$posts;recoveryHttp=$recoveryStatus;projectionStamp=$after.body.projectionStamp})
+        $caseCompleted=$true
         Write-Output 'PASS explicit recovery, rendered current Revision, and exact artifact'
     }
 } catch {
@@ -303,6 +370,11 @@ try {
         $diagnostic=$serverErr.Result
         if ($token) { $diagnostic=$diagnostic.Replace($token,'[redacted]') }
         [IO.File]::WriteAllText((Join-Path $evidence 'inspector.stderr'),$diagnostic,$utf8)
+        if ($caseCompleted -and $ContinuityControl -in @('RecoverVolume','RecoverEvent')) {
+            $expected=if ($ContinuityControl -ceq 'RecoverVolume') {'Complete'} else {'Changed'}
+            $scans=@([regex]::Split($diagnostic,'(?m)(?=^NTFS recovery step 1 )') | Where-Object { $_ -match '^NTFS recovery step 1 ' })
+            Require ($scans.Count -eq 2 -and $scans[1] -match ('(?m)^NTFS recovery step [2-4] .*result='+$expected)) ('Expected a second recovery with multi-step '+$expected+' in inspector.stderr')
+        }
         if ($diagnostic -match '(?m)^owned Inspector rebuild failed: .+$') { Write-Output $matches[0] }
     }
     $http.Dispose()

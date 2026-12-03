@@ -63,6 +63,28 @@ impl<S: JournalPageSource> FixedTargetReader<S> {
         })
     }
 
+    #[cfg(any(windows, test))]
+    pub(super) fn suffix(
+        source: S,
+        interval: &VerifiedInterval,
+        bytes: u64,
+        records: u64,
+    ) -> Result<Self> {
+        let mut reader = Self::begin(source, &interval.origin, bytes, records)?;
+        if reader.last_head < interval.last_head.get() {
+            return Err(ShoreError::Message(
+                "regressing NTFS journal head after verified interval".into(),
+            ));
+        }
+        reader.next_usn = interval.endpoint.next_usn;
+        Ok(reader)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn sampled_head(&self) -> &JournalNativeCursor {
+        &self.target
+    }
+
     pub(crate) fn work(&self) -> ScanWork {
         self.work
     }
@@ -190,4 +212,68 @@ fn check_head(
 
 fn work_cap() -> ShoreError {
     ShoreError::Message("NTFS fixed-target journal work cap was exhausted".into())
+}
+
+/// Private to the live reader process. The retained floor must still cover
+/// the original anchor on every suffix read, including an empty suffix.
+pub(crate) struct VerifiedInterval {
+    pub(super) origin: JournalNativeCursor,
+    pub(super) endpoint: JournalNativeCursor,
+    pub(super) last_head: std::cell::Cell<i64>,
+}
+
+pub(crate) trait JournalBudget {
+    fn remaining(&self) -> Result<(u64, u64)>;
+    fn checkpoint(&self) -> Result<()>;
+    fn account(&self, bytes: u64, records: u64) -> Result<()>;
+}
+
+impl<S: JournalPageSource> FixedTargetReader<S> {
+    pub(super) fn metered_step(&mut self, budget: &impl JournalBudget) -> Result<Step> {
+        let before = self.work;
+        let result = self.read_step(|| budget.checkpoint());
+        budget.account(
+            self.work.bytes - before.bytes,
+            self.work.records - before.records,
+        )?;
+        result
+    }
+
+    pub(super) fn prove(mut self, budget: &impl JournalBudget) -> Result<VerifiedInterval> {
+        loop {
+            let start = self.next_usn;
+            let outcome = self.metered_step(budget)?;
+            eprintln!(
+                "NTFS recovery step {} start={} target={} result={outcome:?} cumulative={:?}",
+                self.steps, start, self.target.next_usn, self.work
+            );
+            match outcome {
+                Step::More { .. } => continue,
+                Step::Changed => {
+                    return Err(ShoreError::Message(
+                        "NTFS recovery found an event-directory change".into(),
+                    ));
+                }
+                Step::Complete(endpoint) => {
+                    return Ok(VerifiedInterval {
+                        origin: self.origin,
+                        endpoint,
+                        last_head: self.last_head.into(),
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn check_suffix(
+        &mut self,
+        interval: &VerifiedInterval,
+        budget: &impl JournalBudget,
+    ) -> Result<Step> {
+        let result = self.metered_step(budget);
+        interval
+            .last_head
+            .set(interval.last_head.get().max(self.last_head));
+        result
+    }
 }

@@ -5,8 +5,8 @@
 use super::JournalNativeCursor;
 
 #[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "read by the explicit recovery operation")
+    all(test, not(windows)),
+    allow(dead_code, reason = "native consumer runs on Windows")
 )]
 pub(crate) mod fixed_target;
 const JOURNAL_READ_BUFFER_BYTES: usize = 64 * 1024;
@@ -237,7 +237,9 @@ mod native {
         JournalChangeCheck, JournalChangeStamp, JournalChangeVerdict, JournalCreatedTransition,
         JournalCreatedTransitionVerdict, JournalNativeCursor,
     };
-    use super::fixed_target::{FixedTargetReader, JournalPageSource};
+    use super::fixed_target::{
+        FixedTargetReader, JournalBudget, JournalPageSource, Step, VerifiedInterval,
+    };
     use super::{
         ContinuityFailure, DEFAULT_MAX_BYTES, DEFAULT_MAX_RECORDS, JOURNAL_READ_BUFFER_BYTES,
         journal_call_failure, parse_page, validate_continuity,
@@ -405,6 +407,23 @@ mod native {
         })
     }
 
+    fn saved_cursor(saved: &JournalChangeStamp) -> Result<&JournalNativeCursor> {
+        saved
+            .native_cursor()
+            .filter(|c| &native_stamp(c) == saved)
+            .ok_or_else(|| ShoreError::Message("invalid saved NTFS journal stamp".into()))
+    }
+
+    fn native_stamp(cursor: &JournalNativeCursor) -> JournalChangeStamp {
+        let mut identity = b"windows-usn-authority-identity-v1\0".to_vec();
+        identity.extend_from_slice(&cursor.volume_serial_number.to_le_bytes());
+        identity.extend_from_slice(&cursor.directory_file_reference.to_le_bytes());
+        let mut change = b"windows-usn-authority-cursor-v1\0".to_vec();
+        change.extend_from_slice(&cursor.journal_id.to_le_bytes());
+        change.extend_from_slice(&cursor.next_usn.to_le_bytes());
+        JournalChangeStamp::observed_with_native_cursor(&identity, &change, cursor.clone())
+    }
+
     fn observe_current(events_dir: &Path) -> Result<CurrentObservation> {
         let directory = OpenOptions::new()
             .read(true)
@@ -448,14 +467,7 @@ mod native {
                 | u64::from(legacy.file_index_low),
             volume_serial_number: id.volume_serial_number,
         };
-        let mut identity = b"windows-usn-authority-identity-v1\0".to_vec();
-        identity.extend_from_slice(&cursor.volume_serial_number.to_le_bytes());
-        identity.extend_from_slice(&cursor.directory_file_reference.to_le_bytes());
-        let mut change = b"windows-usn-authority-cursor-v1\0".to_vec();
-        change.extend_from_slice(&cursor.journal_id.to_le_bytes());
-        change.extend_from_slice(&cursor.next_usn.to_le_bytes());
-        let stamp =
-            JournalChangeStamp::observed_with_native_cursor(&identity, &change, cursor.clone());
+        let stamp = native_stamp(&cursor);
         let directory_identity = (id.volume_serial_number, u128::from_le_bytes(id.file_id));
         Ok(CurrentObservation {
             directory_identity,
@@ -574,9 +586,15 @@ mod native {
             self.0.stamp.clone()
         }
 
-        /// The reader borrows both handles for all its steps. Its target is sampled
-        /// once, independently of the caller's saved cursor.
-        #[cfg_attr(not(test), allow(dead_code, reason = "explicit recovery entry point"))]
+        fn pages<'a>(&'a self, directory: &'a File) -> RetainedPages<'a> {
+            RetainedPages {
+                current: &self.0,
+                directory,
+                storage: vec![0; JOURNAL_READ_BUFFER_BYTES / 8],
+            }
+        }
+
+        #[cfg(test)]
         pub(crate) fn fixed_target<'a>(
             &'a self,
             directory: &'a File,
@@ -584,12 +602,73 @@ mod native {
             bytes: u64,
             records: u64,
         ) -> Result<FixedTargetReader<impl JournalPageSource + 'a>> {
-            let source = RetainedPages {
-                current: &self.0,
-                directory,
-                storage: vec![0; JOURNAL_READ_BUFFER_BYTES / 8],
+            FixedTargetReader::begin(self.pages(directory), origin, bytes, records)
+        }
+
+        pub(crate) fn verify_prefix(
+            &self,
+            directory: &File,
+            saved: &JournalChangeStamp,
+            budget: &impl JournalBudget,
+        ) -> Result<VerifiedInterval> {
+            let origin = saved_cursor(saved)?;
+            let (bytes, records) = budget.remaining()?;
+            FixedTargetReader::begin(self.pages(directory), origin, bytes, records)?.prove(budget)
+        }
+
+        /// A single bounded Inspector check. Every local entry anchor uses its
+        /// own cursor. Only a matching completed fence may supply a prefix.
+        pub(crate) fn verify_read(
+            &self,
+            directory: &File,
+            saved: &JournalChangeStamp,
+            interval: Option<&VerifiedInterval>,
+            budget: &impl JournalBudget,
+        ) -> Result<JournalChangeCheck> {
+            let (bytes, records) = budget.remaining()?;
+            let origin = saved_cursor(saved)?;
+            let mut reader = match interval {
+                Some(interval) if origin == &interval.origin => {
+                    FixedTargetReader::suffix(self.pages(directory), interval, bytes, records)?
+                }
+                Some(_) => {
+                    return Err(ShoreError::Message(
+                        "verified interval anchor mismatch".into(),
+                    ));
+                }
+                None => FixedTargetReader::begin(self.pages(directory), origin, bytes, records)?,
             };
-            FixedTargetReader::begin(source, origin, bytes, records)
+            let outcome = match interval {
+                Some(interval) => reader.check_suffix(interval, budget)?,
+                None => reader.metered_step(budget)?,
+            };
+            let work = reader.work();
+            let (verdict, mechanism) = match outcome {
+                Step::Complete(_) => (
+                    JournalChangeVerdict::Stable,
+                    "stable bounded NTFS journal interval",
+                ),
+                Step::Changed => (
+                    JournalChangeVerdict::Changed,
+                    "continuous NTFS journal interval contains an event-carrier change",
+                ),
+                Step::More { .. } => (
+                    JournalChangeVerdict::Indeterminate,
+                    if work.bytes + JOURNAL_READ_BUFFER_BYTES as u64 > DEFAULT_MAX_BYTES {
+                        "NTFS journal byte work cap was exhausted"
+                    } else {
+                        "NTFS journal page work cap was exhausted"
+                    },
+                ),
+            };
+            Ok(JournalChangeCheck {
+                after: native_stamp(reader.sampled_head()),
+                verdict,
+                mechanism: mechanism.into(),
+                native_bytes_examined: work.bytes,
+                native_records_examined: work.records,
+                relevant_file_references: Vec::new(),
+            })
         }
 
         pub(crate) fn changes_since(
@@ -599,14 +678,7 @@ mod native {
         ) -> Result<JournalChangeCheck> {
             (self.0.cursor, self.0.retained_start_usn) = self.0.retained_head(directory)?;
             let cursor = &self.0.cursor;
-            let mut identity = b"windows-usn-authority-identity-v1\0".to_vec();
-            identity.extend_from_slice(&cursor.volume_serial_number.to_le_bytes());
-            identity.extend_from_slice(&cursor.directory_file_reference.to_le_bytes());
-            let mut change = b"windows-usn-authority-cursor-v1\0".to_vec();
-            change.extend_from_slice(&cursor.journal_id.to_le_bytes());
-            change.extend_from_slice(&cursor.next_usn.to_le_bytes());
-            self.0.stamp =
-                JournalChangeStamp::observed_with_native_cursor(&identity, &change, cursor.clone());
+            self.0.stamp = native_stamp(cursor);
             let Some(previous) = before.native_cursor() else {
                 return Ok(indeterminate(
                     self.0.stamp.clone(),

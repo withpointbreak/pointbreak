@@ -428,6 +428,22 @@ fn exact_read_reports_the_ntfs_scan_limit_under_unrelated_activity() {
 #[test]
 #[ignore = "requires the normal Windows owner console, bound browser and a fresh NTFS fixture"]
 fn current_read_before_recovery_then_inspector_shows_captured_revision() {
+    check_recovery_publication(None);
+}
+
+#[test]
+#[ignore = "requires Windows owner console, bound Edge and fresh NTFS fixture"]
+fn explicit_recovery_restores_an_exact_revision_after_unrelated_volume_activity() {
+    check_recovery_publication(Some("RecoverVolume"));
+}
+
+#[test]
+#[ignore = "requires Windows owner console and a fresh NTFS fixture"]
+fn explicit_recovery_refuses_a_transient_change_after_the_first_scan_step() {
+    check_recovery_publication(Some("RecoverEvent"));
+}
+
+fn check_recovery_publication(control: Option<&str>) {
     let (fixture, capture) = captured_current_fixture();
     let store = fixture.repo.join(".git/pointbreak");
     let parents = ["operations", "artifacts/objects", "events"];
@@ -442,26 +458,33 @@ fn current_read_before_recovery_then_inspector_shows_captured_revision() {
     let identities = ids(&paths);
     let ledger =
         owned_capture_ledger::capture_ledger_snapshot(&store, &fixture.evidence, "before-read");
-    run_current_inspector(None);
-    let report: Value =
-        serde_json::from_slice(&fs::read(fixture.evidence.join("inspector-result.json")).unwrap())
-            .unwrap();
-    assert_eq!(report["changeId"], capture["changeId"]);
-    assert_eq!(report["revisionId"], capture["revision"]["revisionId"]);
-    assert_eq!(
-        report["artifactHash"],
-        capture["revision"]["objectArtifactContentHash"]
-    );
-    assert_eq!(report["beforeRecovery"]["code"], "projection_unstable");
-    assert_eq!(report["beforeRecovery"]["httpStatus"], 503);
-    assert_eq!(report["recoveryPosts"], 1);
-    assert_eq!(report["currentChoices"], 1);
-    assert_eq!(
-        fs::read_dir(store.join("derived/publications"))
-            .unwrap()
-            .count(),
-        1
-    );
+    run_current_inspector(control);
+    if control != Some("RecoverEvent") {
+        let report: Value = serde_json::from_slice(
+            &fs::read(fixture.evidence.join("inspector-result.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["changeId"], capture["changeId"]);
+        assert_eq!(report["revisionId"], capture["revision"]["revisionId"]);
+        assert_eq!(
+            report["artifactHash"],
+            capture["revision"]["objectArtifactContentHash"]
+        );
+        assert_eq!(report["beforeRecovery"]["code"], "projection_unstable");
+        assert_eq!(report["beforeRecovery"]["httpStatus"], 503);
+        assert_eq!(report["recoveryPosts"], 1);
+        assert_eq!(report["currentChoices"], 1);
+        assert_eq!(
+            fs::read_dir(store.join("derived/publications"))
+                .unwrap()
+                .count(),
+            if control == Some("RecoverVolume") {
+                2
+            } else {
+                1
+            }
+        );
+    }
     assert_eq!(immutable(), before);
     assert_eq!(ids(&paths), identities);
     assert_eq!(
@@ -469,6 +492,6 @@ fn current_read_before_recovery_then_inspector_shows_captured_revision() {
         ledger
     );
     println!(
-        "PASS Inspector displayed the captured Revision as current and authority remained unchanged"
+        "PASS signed authority bytes, file identities and completed ledger state were preserved"
     );
 }

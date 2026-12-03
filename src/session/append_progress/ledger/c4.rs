@@ -1,5 +1,6 @@
 //! Closed private append/restart protocol. No product route calls this module.
 use super::super::audit as budget;
+use super::super::read::{ProgressHistory, ProgressReadFence};
 use super::*;
 pub(in crate::session::append_progress) mod audit;
 use rusqlite::OptionalExtension;
@@ -499,14 +500,25 @@ fn load(db: &Connection, inputs: &InitialInputs, command: &Command) -> Result<Sn
 /// This deliberately does not call execute(), reconcile(), or any writer path.
 pub(in crate::session::append_progress) fn observe_completed(
     evidence: RetainedEvidence<'_>,
-) -> Result<super::super::read::ProgressReadFence> {
-    completed_scope(evidence, |_, _, _| Ok(())).map(|(fence, ())| fence)
+    history: &ProgressHistory,
+) -> Result<ProgressReadFence> {
+    completed_scope(evidence, |_, _| Ok(history.clone()), |_, _, _| Ok(()))
+        .map(|(fence, (), _)| fence)
+}
+
+#[cfg(windows)]
+pub(in crate::session::append_progress) fn recover_completed(
+    evidence: RetainedEvidence<'_>,
+) -> Result<ProgressHistory> {
+    completed_scope(evidence, ProgressHistory::acquire, |_, _, _| Ok(()))
+        .map(|(_, (), history)| history)
 }
 
 fn completed_scope<T>(
     evidence: RetainedEvidence<'_>,
+    prepare: impl FnOnce(&RetainedEvidence<'_>, &ProgressReadFence) -> Result<ProgressHistory>,
     inspect: impl FnOnce(&Connection, &Snapshot, &InitialInputs) -> Result<T>,
-) -> Result<(super::super::read::ProgressReadFence, T)> {
+) -> Result<(ProgressReadFence, T, ProgressHistory)> {
     evidence.validate_live()?;
     let anchor = evidence.journal_stamp()?;
     let reserve = budget::reserve_retirement(evidence.retirement_read_bytes()?)?;
@@ -529,10 +541,7 @@ fn completed_scope<T>(
             if !snapshot.state.phase.completed() {
                 return Err(fail("recovery-required: progress obligation is pending"));
             }
-            context.gate(db, &snapshot.state.native)?;
-            let inspected = inspect(db, &snapshot, context.evidence.inputs())?;
-            context.gate(db, &snapshot.state.native)?;
-            let state = snapshot.state;
+            let state = &snapshot.state;
             let state_sha256 = sha256_json_hex(&json!({
                 "binding": state.binding, "head": state.head, "prefix": state.prefix,
                 "native": state.native, "phase": state.phase.text(),
@@ -541,11 +550,15 @@ fn completed_scope<T>(
             let fence = super::super::read::ProgressReadFence::completed(
                 &context.evidence,
                 state.head,
-                state.prefix,
-                state.native,
+                state.prefix.clone(),
+                state.native.clone(),
                 state_sha256,
             )?;
-            Ok((fence, inspected))
+            let history = prepare(&context.evidence, &fence)?;
+            context.progress_gate(db, &history, &fence)?;
+            let inspected = inspect(db, &snapshot, context.evidence.inputs())?;
+            context.progress_gate(db, &history, &fence)?;
+            Ok((fence, inspected, history))
         })
     });
     // Both success and failure retire through exactly the same owned finish.
@@ -555,12 +568,9 @@ fn completed_scope<T>(
     let finished = finished?;
     finished.evidence().validate_live()?;
     accept_check(&anchor, &finished.evidence().journal_check(&anchor)?)?;
-    let (fence, inspected) = result?;
-    accept_check(
-        fence.native_stamp(),
-        &finished.evidence().journal_check(fence.native_stamp())?,
-    )?;
-    Ok((fence, inspected))
+    let (fence, inspected, history) = result?;
+    history.check(finished.evidence(), &fence)?;
+    Ok((fence, inspected, history))
 }
 
 fn canonical_option<T: Serialize>(v: &Option<T>) -> Result<Option<String>> {

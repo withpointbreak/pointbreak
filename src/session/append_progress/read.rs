@@ -104,13 +104,58 @@ impl ProgressReadFence {
 #[cfg(any(target_os = "macos", windows))]
 pub(super) fn observe(context: &ReadContext) -> Result<ProgressReadFence> {
     owner::require_quiescent()?;
-    ledger::c4::observe_completed(RetainedEvidence::capture_read(context)?)
+    ledger::c4::observe_completed(RetainedEvidence::capture_read(context)?, &context.history)
+}
+
+/// A historical interval can only shorten a check on the exact completed
+/// fence that produced it. Every use still verifies the current native suffix.
+#[derive(Default, Clone)]
+pub(super) struct ProgressHistory {
+    #[cfg(windows)]
+    proof: Option<
+        std::rc::Rc<(
+            ProgressReadFence,
+            crate::session::store::backend::ntfs_journal::fixed_target::VerifiedInterval,
+        )>,
+    >,
+}
+impl ProgressHistory {
+    #[cfg(windows)]
+    pub(super) fn acquire(
+        evidence: &RetainedEvidence<'_>,
+        fence: &ProgressReadFence,
+    ) -> Result<Self> {
+        let interval = evidence.verify_prefix(fence)?;
+        Ok(Self {
+            proof: Some(std::rc::Rc::new((fence.clone(), interval))),
+        })
+    }
+    pub(super) fn check(
+        &self,
+        evidence: &RetainedEvidence<'_>,
+        fence: &ProgressReadFence,
+    ) -> Result<()> {
+        #[cfg(windows)]
+        if let Some(proof) = &self.proof
+            && &proof.0 == fence
+        {
+            return super::ledger::accept_check(
+                fence.native_stamp(),
+                &evidence.verify_suffix(fence.native_stamp(), &proof.1)?,
+            );
+        }
+        super::ledger::accept_check(
+            fence.native_stamp(),
+            &evidence.journal_check(fence.native_stamp())?,
+        )
+    }
 }
 
 /// Actual clone admission and physical roots live across pre/query/post scopes.
 /// This context is never constructed by a stock/shared-host service.
 #[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) struct ReadContext {
+    pub(super) history: ProgressHistory,
     pub(super) root: native::NativeRootHandle,
     pub(super) repository_root: native::NativeRootHandle,
     pub(super) clone: crate::session::store::family_topology::CloneBindingGuard,
@@ -122,11 +167,51 @@ pub(in crate::session) struct ReadContext {
 }
 #[cfg(any(target_os = "macos", windows))]
 impl ReadContext {
+    #[cfg(target_os = "macos")]
     pub(in crate::session) fn begin(
         repo: &std::path::Path,
         request: &str,
         actor: &str,
     ) -> Result<Self> {
+        let value = Self::admit(repo, request, actor)?;
+        value.observe()?;
+        Ok(value)
+    }
+
+    pub(super) fn for_operation(
+        owner: &super::OwnedDataCommand,
+        repo: &std::path::Path,
+        request: &str,
+        actor: &str,
+        rebuilding: bool,
+    ) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            let mut value = Self::admit(repo, request, actor)?;
+            if !rebuilding {
+                value.history = owner.published_history();
+                value.observe()?;
+            }
+            Ok(value)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (owner, rebuilding);
+            Self::begin(repo, request, actor)
+        }
+    }
+
+    #[cfg(windows)]
+    pub(in crate::session) fn recover_history(
+        &mut self,
+        authority: &crate::session::store::authority_lock::StoreAuthorityLock,
+    ) -> Result<()> {
+        let evidence = RetainedEvidence::capture_authority_read(self, authority)?;
+        self.history = ledger::c4::recover_completed(evidence)?;
+        Ok(())
+    }
+
+    fn admit(repo: &std::path::Path, request: &str, actor: &str) -> Result<Self> {
         owner::require_quiescent()?;
         super::enrollment::validate_request(request, true, "review_change_revision_progress_v1")?;
         let common = crate::paths::CommonDirPaths::resolve(repo)?;
@@ -172,7 +257,8 @@ impl ReadContext {
         let root = native::read_root(resolved.store_dir())?;
         let store = native::root_snapshot(&root)?.canonical;
         clone.validate(common.common_dir())?;
-        let value = Self {
+        Ok(Self {
+            history: ProgressHistory::default(),
             root,
             repository_root,
             clone,
@@ -181,10 +267,7 @@ impl ReadContext {
             actor: actor.into(),
             store,
             profile: resolved.derived_access_profile(),
-        };
-        // Complete bounded admission before a derived reader can use this context.
-        value.observe()?;
-        Ok(value)
+        })
     }
     pub(in crate::session) fn selected_event_bytes(&self, digest: &str) -> Result<Vec<u8>> {
         super::require_quiescent_data()?;
@@ -327,6 +410,6 @@ impl ReadContext {
         owner::require_quiescent()?;
         let mut evidence = RetainedEvidence::capture_read(self)?;
         evidence.retain_scope_witnesses(retained)?;
-        ledger::c4::observe_completed(evidence)
+        ledger::c4::observe_completed(evidence, &self.history)
     }
 }

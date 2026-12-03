@@ -482,7 +482,14 @@ impl Supervisor {
                 drop(state);
                 return self.status();
             }
-            if matches!(state.outcome, "idle" | "completed") && state.active.is_none() {
+            // A status observation may have started since Edge rendered Retry.
+            // Queue the explicit control behind healthy enrolled reads in the
+            // same serial worker. Unknown or retired epochs still cannot admit it.
+            if (matches!(state.outcome, "idle" | "completed") && state.active.is_none())
+                || (self.selection.is_some()
+                    && state.outcome == "running"
+                    && state.active.is_some())
+            {
                 state.next_operation += 1;
                 let operation = state.next_operation;
                 let (reply, _receive) = mpsc::sync_channel(1);
@@ -836,6 +843,25 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                     response
                 }
             };
+            // Serialize completion with cancellation on the same slot and epoch.
+            // If the frame cannot be sent, the entire child and its proof retire.
+            let mut active = lock(&cancellation);
+            #[cfg(windows)]
+            let response = if selection.is_some() && response.status.starts_with('2') {
+                let live = active
+                    .as_ref()
+                    .is_some_and(|(id, token)| *id == operation && Arc::ptr_eq(token, &cancelled))
+                    && !cancelled.load(Ordering::Acquire);
+                if owner.finish_inspector_operation(&cancelled, live) {
+                    response
+                } else {
+                    observed = enrolled_status("unavailable", None);
+                    unavailable("operation retired before completion")
+                }
+            } else {
+                owner.finish_inspector_operation(&cancelled, false);
+                response
+            };
             write_frame(
                 &Reply {
                     epoch,
@@ -847,7 +873,6 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                 &mut output,
                 RESPONSE_LIMIT,
             )?;
-            let mut active = lock(&cancellation);
             if active.as_ref().is_some_and(|(id, _)| *id == operation) {
                 *active = None;
             }

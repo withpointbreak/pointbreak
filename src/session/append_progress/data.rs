@@ -43,7 +43,7 @@ pub struct OwnedDataRequest {
 /// function neither enters process ownership nor accepts arbitrary SQL.
 #[doc(hidden)]
 pub fn run_owned_data_request(
-    _owner: &OwnedDataCommand,
+    owner: &OwnedDataCommand,
     request: OwnedDataRequest,
     cancelled: Arc<AtomicBool>,
 ) -> Result<serde_json::Value> {
@@ -54,15 +54,25 @@ pub fn run_owned_data_request(
         ));
     }
     let _work = super::enter_data_work(request.limits, cancelled.clone())?;
-    let mut context = ReadContext::begin(
+    let mut context = ReadContext::for_operation(
+        owner,
         &request.repository,
         &request.request_id,
         &request.enrollment_actor,
+        matches!(request.operation, OwnedDataOperation::Rebuild),
     )?;
     match request.operation {
         OwnedDataOperation::Identity => context.identity_document(),
         OwnedDataOperation::Rebuild => {
-            let publication = enrolled::rebuild(&mut context, cancelled)?;
+            let publication = enrolled::rebuild(&mut context, cancelled.clone())?;
+            #[cfg(windows)]
+            {
+                super::data_work_checkpoint()?;
+                owner
+                    .history
+                    .borrow_mut()
+                    .stage(cancelled, _work.0.deadline(), context.history);
+            }
             Ok(serde_json::json!({"version":1,"operation":"rebuild","publication":publication}))
         }
         OwnedDataOperation::ReviewCursor {
@@ -104,7 +114,7 @@ pub fn run_owned_data_request(
 /// acquire or retain a raw SQL connection. Final admission follows the callback.
 #[doc(hidden)]
 pub fn with_owned_inspector_request<T>(
-    _owner: &OwnedDataCommand,
+    owner: &OwnedDataCommand,
     repository: &std::path::Path,
     request_id: &str,
     enrollment_actor: &str,
@@ -116,7 +126,8 @@ pub fn with_owned_inspector_request<T>(
 ) -> Result<T> {
     super::require_quiescent_data()?;
     let _work = super::enter_data_work(limits, cancelled)?;
-    let context = ReadContext::begin(repository, request_id, enrollment_actor)?;
+    let context =
+        ReadContext::for_operation(owner, repository, request_id, enrollment_actor, false)?;
     crate::session::derived_access::enrolled::with_request_pin(&context, |pin| {
         let mut reader =
             crate::session::derived_access::enrolled_inspector::OwnedInspectorReader::from_pin(

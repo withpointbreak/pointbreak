@@ -1160,7 +1160,7 @@ fn decode_stamp(encoded: &str) -> Result<JournalChangeStamp> {
     supported_stamp(&value)?;
     Ok(value)
 }
-fn accept_check(anchor: &JournalChangeStamp, check: &JournalChangeCheck) -> Result<()> {
+pub(super) fn accept_check(anchor: &JournalChangeStamp, check: &JournalChangeCheck) -> Result<()> {
     supported_stamp(anchor)?;
     supported_stamp(&check.after)?;
     let (
@@ -2222,6 +2222,19 @@ impl OwnerContext<'_> {
     fn gate(&self, db: &Connection, anchor: &JournalChangeStamp) -> Result<()> {
         self.evidence.validate_live()?;
         accept_check(anchor, &self.evidence.journal_check(anchor)?)?;
+        self.visit_roles(db)
+    }
+    fn progress_gate(
+        &self,
+        db: &Connection,
+        history: &super::read::ProgressHistory,
+        fence: &super::read::ProgressReadFence,
+    ) -> Result<()> {
+        self.evidence.validate_live()?;
+        history.check(&self.evidence, fence)?;
+        self.visit_roles(db)
+    }
+    fn visit_roles(&self, db: &Connection) -> Result<()> {
         // SAFETY: the lexical non-owning wrapper cannot outlive NativeSqlOwner.
         let rc = unsafe {
             if self.profile.readonly() {

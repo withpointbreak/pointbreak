@@ -49,6 +49,8 @@ pub(in crate::session) fn rebuild(
     let authority = StoreAuthorityLock::try_acquire_existing(context.store_dir())?
         .ok_or_else(|| fail("authority busy"))?;
     authority.validate_physical_root(context.store_dir())?;
+    #[cfg(windows)]
+    context.recover_history(&authority)?;
     context.provision_rebuild_layout(&paths)?;
     let rebuild = paths.try_existing_rebuild_lease().map_err(fail)?;
     let (epoch, generation_id) = paths.next_generation().map_err(fail)?;

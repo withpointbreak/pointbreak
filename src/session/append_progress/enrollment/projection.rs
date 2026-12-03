@@ -44,14 +44,7 @@ impl<'a> RetainedEvidence<'a> {
         rebuild: &'a RebuildLease,
     ) -> Result<Self> {
         Self::projection_layout(context, layout)?;
-        authority.validate_physical_root(context.store_dir())?;
-        let mut evidence = Self::capture_read(context)?;
-        evidence._authority = Some(authority);
-        evidence.members.push(RetainedMember::present(
-            EvidenceRole::Authority,
-            context.store_dir().join("authority.writer.lock"),
-            EvidenceHandle::Borrowed(authority.retained_file()),
-        )?);
+        let mut evidence = Self::capture_authority_read(context, authority)?;
         evidence.members.push(RetainedMember::present(
             EvidenceRole::RebuildLease,
             layout.rebuild_lock_path(),
@@ -60,6 +53,22 @@ impl<'a> RetainedEvidence<'a> {
         evidence.validate_live()?;
         Ok(evidence)
     }
+    pub(in crate::session::append_progress) fn capture_authority_read(
+        context: &'a super::super::read::ReadContext,
+        authority: &'a StoreAuthorityLock,
+    ) -> Result<Self> {
+        authority.validate_physical_root(context.store_dir())?;
+        let mut evidence = Self::capture_read(context)?;
+        evidence._authority = Some(authority);
+        evidence.members.push(RetainedMember::present(
+            EvidenceRole::Authority,
+            context.store_dir().join("authority.writer.lock"),
+            EvidenceHandle::Borrowed(authority.retained_file()),
+        )?);
+        evidence.validate_live()?;
+        Ok(evidence)
+    }
+
     fn projection_layout(
         context: &super::super::read::ReadContext,
         layout: &GenerationLayout,
