@@ -154,12 +154,12 @@ describe("Change-first recovery integration", () => {
               actions: [],
               child: {
                 epoch: 1,
-                operation: completed ? null : 1,
-                requestId: completed ? null : "a".repeat(32),
-                lastCompletedOperation: completed ? 1 : null,
-                lastCompletedRequestId: completed ? "a".repeat(32) : null,
-                lastCompletedKind: completed ? "rebuild" : null,
-                lastCompletedOutcome: completed ? "succeeded" : null,
+                operation: completed ? null : 2,
+                requestId: completed ? null : "b".repeat(32),
+                lastCompletedOperation: 1,
+                lastCompletedRequestId: "a".repeat(32),
+                lastCompletedKind: "rebuild",
+                lastCompletedOutcome: "succeeded",
                 state: completed ? "completed" : "unknown",
                 detail: "child observation",
                 cooperativeCancellation: true,
@@ -191,6 +191,7 @@ describe("Change-first recovery integration", () => {
     await bootstrapChangeInspector({ poll: false });
     await vi.advanceTimersByTimeAsync(0);
     expect(statusRequests).toBe(1);
+    expect(profileRequests).toBe(1);
     const beforeCompletion = profileRequests;
     await vi.advanceTimersByTimeAsync(750);
     expect(statusRequests).toBe(3);
