@@ -190,7 +190,10 @@ function CheckReplacementDetail($original, $replacement, $event, [string]$stamp)
             Require ($doc.revisionCurrency -ceq 'current' -and @($doc.factPresentations).Count -eq 0 -and @($doc.factPorts).Count -eq 0) 'B acquired review evidence'
             Require (@($view.cards).Count -eq 0 -and -not $view.text.Contains($title)) 'Inspector displayed A review evidence on B'
         } else {
-            Require ($doc.revisionCurrency -ceq 'superseded' -and @($doc.factPresentations).Count -eq 1) 'Expected one retained fact on superseded A'
+            Require ($doc.revisionCurrency -ceq 'stale_by_supersession') ("Unexpected A revisionCurrency: "+$doc.revisionCurrency)
+            Require ($doc.relationClassification -ceq 'superseded') ("Unexpected A relationClassification: "+$doc.relationClassification)
+            $factCount=@($doc.factPresentations).Count
+            Require ($factCount -eq 1) ("Expected one retained fact on superseded A, found "+$factCount)
             $fact=$doc.factPresentations[0]
             Require ($fact.family -ceq 'observation' -and $fact.factId -ceq $factId -and $fact.recordingEventId -ceq $event.eventId -and $fact.originRevision.revisionId -ceq $revision.revisionId -and $fact.originRevision.objectArtifactContentHash -ceq $revision.objectArtifactContentHash) 'Original A observation, recording event or exact origin differs'
             $content=$doc.factContentPresentations.PSObject.Properties[$factId].Value.content
