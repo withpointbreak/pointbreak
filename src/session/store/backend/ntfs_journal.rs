@@ -2,6 +2,14 @@
 //! The parser and continuity rules are platform-neutral so their fail-closed
 //! behavior is testable off Windows; native I/O stays behind `cfg(windows)`.
 
+use super::JournalNativeCursor;
+
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "read by the explicit recovery operation")
+)]
+pub(crate) mod fixed_target;
+const JOURNAL_READ_BUFFER_BYTES: usize = 64 * 1024;
 const USN_V2_MINIMUM_RECORD_LENGTH: usize = 60;
 #[cfg(any(windows, test))]
 const DEFAULT_MAX_BYTES: u64 = 1024 * 1024;
@@ -22,7 +30,6 @@ enum ContinuityFailure {
     CursorOutsideRetainedInterval,
 }
 
-#[cfg(windows)]
 impl ContinuityFailure {
     fn mechanism(self) -> &'static str {
         match self {
@@ -64,27 +71,12 @@ fn parse_page(
         return Err("NTFS journal page omitted its continuation USN".to_owned());
     }
     let next_usn = read_i64(bytes, 0)?;
-    let mut offset = 8_usize;
+    let mut records = &bytes[8..];
     let mut records_examined = 0_u64;
     let mut relevant_file_references = Vec::new();
-    while offset < bytes.len() {
-        if bytes.len() - offset < 8 {
-            return Err("NTFS journal page ended inside a record header".to_owned());
-        }
-        let record_length = read_u32(bytes, offset)? as usize;
-        let record_end = offset
-            .checked_add(record_length)
-            .ok_or_else(|| "NTFS journal record length overflowed".to_owned())?;
-        if record_length < USN_V2_MINIMUM_RECORD_LENGTH || record_end > bytes.len() {
-            return Err("NTFS journal record length is invalid".to_owned());
-        }
-        let major_version = read_u16(bytes, offset + 4)?;
-        if major_version != 2 {
-            return Err(format!(
-                "NTFS journal returned unsupported record version {major_version}"
-            ));
-        }
-        let record_usn = read_i64(bytes, offset + 24)?;
+    while !records.is_empty() {
+        let record = take_record(&mut records)?;
+        let record_usn = read_i64(record, 24)?;
         if record_usn >= target_usn {
             break;
         }
@@ -94,21 +86,9 @@ fn parse_page(
         if records_examined > remaining_records {
             return Err("NTFS journal record work cap was exhausted".to_owned());
         }
-        let parent_reference = read_u64(bytes, offset + 16)?;
-        let file_reference = read_u64(bytes, offset + 8)?;
-        let name_length = read_u16(bytes, offset + 56)? as usize;
-        let name_offset = read_u16(bytes, offset + 58)? as usize;
-        let name_end = name_offset
-            .checked_add(name_length)
-            .ok_or_else(|| "NTFS journal file-name range overflowed".to_owned())?;
-        if !name_length.is_multiple_of(2)
-            || name_offset < USN_V2_MINIMUM_RECORD_LENGTH
-            || name_end > record_length
-        {
-            return Err("NTFS journal file-name range is invalid".to_owned());
-        }
-        let name_bytes = &bytes[offset + name_offset..offset + name_end];
-        let _name = decode_utf16(name_bytes)?;
+        let parent_reference = read_u64(record, 16)?;
+        let file_reference = read_u64(record, 8)?;
+        validate_record_name(record)?;
         // The unprivileged control code strips file names but retains the
         // parent file reference. Conservatively invalidate on any direct child
         // record under `events/`; unrelated/temp children may trigger an audit,
@@ -118,13 +98,48 @@ fn parse_page(
         {
             relevant_file_references.push(file_reference);
         }
-        offset = record_end;
     }
     Ok(ParsedPage {
         next_usn,
         records_examined,
         relevant_file_references,
     })
+}
+
+fn take_record<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
+    if bytes.len() < 8 {
+        return Err("NTFS journal page ended inside a record header".into());
+    }
+    let length = read_u32(bytes, 0)? as usize;
+    if length < USN_V2_MINIMUM_RECORD_LENGTH || length > bytes.len() {
+        return Err("NTFS journal record length is invalid".into());
+    }
+    let version = read_u16(bytes, 4)?;
+    if version != 2 {
+        return Err(format!(
+            "NTFS journal returned unsupported record version {version}"
+        ));
+    }
+    let (record, remaining) = bytes.split_at(length);
+    *bytes = remaining;
+    Ok(record)
+}
+
+fn validate_record_name(record: &[u8]) -> Result<(), String> {
+    let name_length = read_u16(record, 56)? as usize;
+    let name_offset = read_u16(record, 58)? as usize;
+    let name_end = name_offset
+        .checked_add(name_length)
+        .ok_or_else(|| "NTFS journal file-name range overflowed".to_owned())?;
+    if !name_length.is_multiple_of(2)
+        || name_offset < USN_V2_MINIMUM_RECORD_LENGTH
+        || name_end > record.len()
+    {
+        return Err("NTFS journal file-name range is invalid".to_owned());
+    }
+    let name_bytes = &record[name_offset..name_end];
+    decode_utf16(name_bytes)?;
+    Ok(())
 }
 
 fn decode_utf16(bytes: &[u8]) -> Result<String, String> {
@@ -222,9 +237,10 @@ mod native {
         JournalChangeCheck, JournalChangeStamp, JournalChangeVerdict, JournalCreatedTransition,
         JournalCreatedTransitionVerdict, JournalNativeCursor,
     };
+    use super::fixed_target::{FixedTargetReader, JournalPageSource};
     use super::{
-        ContinuityFailure, DEFAULT_MAX_BYTES, DEFAULT_MAX_RECORDS, journal_call_failure,
-        parse_page, validate_continuity,
+        ContinuityFailure, DEFAULT_MAX_BYTES, DEFAULT_MAX_RECORDS, JOURNAL_READ_BUFFER_BYTES,
+        journal_call_failure, parse_page, validate_continuity,
     };
     use crate::error::{Result, ShoreError};
 
@@ -232,7 +248,6 @@ mod native {
     const FILE_ID_INFO_CLASS: i32 = 18;
     const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00f4;
     const FSCTL_READ_UNPRIVILEGED_USN_JOURNAL: u32 = 0x0009_03ab;
-    const JOURNAL_READ_BUFFER_BYTES: usize = 64 * 1024;
 
     #[repr(C)]
     struct FileIdInfo {
@@ -558,22 +573,31 @@ mod native {
         pub(crate) fn stamp(&self) -> JournalChangeStamp {
             self.0.stamp.clone()
         }
+
+        /// The reader borrows both handles for all its steps. Its target is sampled
+        /// once, independently of the caller's saved cursor.
+        #[cfg_attr(not(test), allow(dead_code, reason = "explicit recovery entry point"))]
+        pub(crate) fn fixed_target<'a>(
+            &'a self,
+            directory: &'a File,
+            origin: &JournalNativeCursor,
+            bytes: u64,
+            records: u64,
+        ) -> Result<FixedTargetReader<impl JournalPageSource + 'a>> {
+            let source = RetainedPages {
+                current: &self.0,
+                directory,
+                storage: vec![0; JOURNAL_READ_BUFFER_BYTES / 8],
+            };
+            FixedTargetReader::begin(source, origin, bytes, records)
+        }
+
         pub(crate) fn changes_since(
             &mut self,
             directory: &File,
             before: &JournalChangeStamp,
         ) -> Result<JournalChangeCheck> {
-            if crate::session::store::authority_lock::file_identity(directory)?.parts()
-                != self.0.directory_identity
-            {
-                return Err(ShoreError::Message(
-                    "retained journal directory changed".into(),
-                ));
-            }
-            let journal = query_journal(&self.0.volume, &self.0.volume_mount)?;
-            self.0.cursor.journal_id = journal.journal_id;
-            self.0.cursor.next_usn = journal.next_usn;
-            self.0.retained_start_usn = journal.first_usn.max(journal.lowest_valid_usn);
+            (self.0.cursor, self.0.retained_start_usn) = self.0.retained_head(directory)?;
             let cursor = &self.0.cursor;
             let mut identity = b"windows-usn-authority-identity-v1\0".to_vec();
             identity.extend_from_slice(&cursor.volume_serial_number.to_le_bytes());
@@ -608,6 +632,85 @@ mod native {
         }
     }
 
+    struct RetainedPages<'a> {
+        current: &'a CurrentObservation,
+        directory: &'a File,
+        storage: Vec<u64>,
+    }
+
+    impl CurrentObservation {
+        fn retained_head(&self, directory: &File) -> Result<(JournalNativeCursor, i64)> {
+            if crate::session::store::authority_lock::file_identity(directory)?.parts()
+                != self.directory_identity
+            {
+                return Err(ShoreError::Message(
+                    "retained journal directory changed".into(),
+                ));
+            }
+            let head = query_journal(&self.volume, &self.volume_mount)?;
+            let cursor = JournalNativeCursor {
+                journal_id: head.journal_id,
+                next_usn: head.next_usn,
+                ..self.cursor.clone()
+            };
+            Ok((cursor, head.first_usn.max(head.lowest_valid_usn)))
+        }
+    }
+
+    impl JournalPageSource for RetainedPages<'_> {
+        fn head(&self) -> Result<(JournalNativeCursor, i64)> {
+            self.current.retained_head(self.directory)
+        }
+
+        fn read_page(&mut self, start: i64, journal_id: u64) -> Result<&[u8]> {
+            let result = read_usn_page(&self.current.volume, journal_id, start, &mut self.storage);
+            let bytes = result.map_err(|error| {
+                journal_call_failure("read NTFS USN journal", &self.current.volume_mount, &error)
+            })?;
+            bytemuck_words(&self.storage)
+                .get(..bytes)
+                .ok_or_else(|| ShoreError::Message("invalid NTFS journal byte count".into()))
+        }
+    }
+
+    fn read_usn_page(
+        volume: &File,
+        journal_id: u64,
+        start_usn: i64,
+        storage: &mut [u64],
+    ) -> std::io::Result<usize> {
+        let mut request = ReadUsnJournalDataV1 {
+            start_usn,
+            reason_mask: u32::MAX,
+            return_only_on_close: 0,
+            timeout: 0,
+            bytes_to_wait_for: 0,
+            usn_journal_id: journal_id,
+            min_major_version: 2,
+            max_major_version: 2,
+        };
+        let mut returned = 0_u32;
+        // SAFETY: request and aligned output storage remain valid for this
+        // synchronous unprivileged journal read.
+        let ok = unsafe {
+            DeviceIoControl(
+                volume.as_raw_handle(),
+                FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
+                (&raw mut request).cast(),
+                std::mem::size_of::<ReadUsnJournalDataV1>() as u32,
+                storage.as_mut_ptr().cast(),
+                std::mem::size_of_val(storage) as u32,
+                &raw mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(returned as usize)
+        }
+    }
+
     fn read_retained_interval(
         current: &CurrentObservation,
         mut start_usn: i64,
@@ -628,48 +731,29 @@ mod native {
                     "NTFS journal byte work cap was exhausted".to_owned(),
                 ));
             }
-            let mut request = ReadUsnJournalDataV1 {
+            let returned = match read_usn_page(
+                &current.volume,
+                current.cursor.journal_id,
                 start_usn,
-                reason_mask: u32::MAX,
-                return_only_on_close: 0,
-                timeout: 0,
-                bytes_to_wait_for: 0,
-                usn_journal_id: current.cursor.journal_id,
-                min_major_version: 2,
-                max_major_version: 2,
-            };
-            let mut returned = 0_u32;
-            // SAFETY: request and aligned output storage remain valid for this
-            // synchronous unprivileged journal read.
-            let ok = unsafe {
-                DeviceIoControl(
-                    current.volume.as_raw_handle(),
-                    FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
-                    (&raw mut request).cast(),
-                    std::mem::size_of::<ReadUsnJournalDataV1>() as u32,
-                    storage.as_mut_ptr().cast(),
-                    (storage.len() * 8) as u32,
-                    &raw mut returned,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                let error = std::io::Error::last_os_error();
-                // A journal deleted after the head query fails the read the
-                // same way a missing one fails the query.
-                if let failure @ ShoreError::JournalUnavailable(_) =
-                    journal_call_failure("read NTFS USN journal", &current.volume_mount, &error)
-                {
-                    return Err(failure);
+                &mut storage,
+            ) {
+                Ok(count) => count,
+                Err(error) => {
+                    // A journal deleted after the head query fails the read the
+                    // same way a missing one fails the query.
+                    if let failure @ ShoreError::JournalUnavailable(_) =
+                        journal_call_failure("read NTFS USN journal", &current.volume_mount, &error)
+                    {
+                        return Err(failure);
+                    }
+                    return Ok(indeterminate(
+                        current.stamp.clone(),
+                        bytes_examined,
+                        records_examined,
+                        format!("unprivileged NTFS journal read failed: {error}"),
+                    ));
                 }
-                return Ok(indeterminate(
-                    current.stamp.clone(),
-                    bytes_examined,
-                    records_examined,
-                    format!("unprivileged NTFS journal read failed: {error}"),
-                ));
-            }
-            let returned = returned as usize;
+            };
             if returned < 8 || returned > storage.len() * 8 {
                 return Ok(indeterminate(
                     current.stamp.clone(),
@@ -816,6 +900,9 @@ pub(crate) use native::RetainedJournal;
 pub(super) use native::{capture, changes_since, created_transition};
 
 #[cfg(test)]
+mod fixed_target_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -887,7 +974,7 @@ mod tests {
         );
     }
 
-    fn cursor(journal_id: u64, next_usn: i64) -> super::super::JournalNativeCursor {
+    pub(super) fn cursor(journal_id: u64, next_usn: i64) -> super::super::JournalNativeCursor {
         super::super::JournalNativeCursor {
             journal_id,
             next_usn,
@@ -1249,7 +1336,7 @@ mod tests {
         assert_eq!(record_capped.verdict, JournalChangeVerdict::Indeterminate);
     }
 
-    fn page(next_usn: i64, records: &[Vec<u8>]) -> Vec<u8> {
+    pub(super) fn page(next_usn: i64, records: &[Vec<u8>]) -> Vec<u8> {
         let mut bytes = next_usn.to_le_bytes().to_vec();
         for record in records {
             bytes.extend_from_slice(record);
@@ -1257,7 +1344,7 @@ mod tests {
         bytes
     }
 
-    fn record(major: u16, parent: u64, usn: i64, name: &str) -> Vec<u8> {
+    pub(super) fn record(major: u16, parent: u64, usn: i64, name: &str) -> Vec<u8> {
         let name = name.encode_utf16().collect::<Vec<_>>();
         let unaligned = USN_V2_MINIMUM_RECORD_LENGTH + name.len() * 2;
         let length = (unaligned + 7) & !7;
