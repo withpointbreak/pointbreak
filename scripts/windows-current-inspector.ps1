@@ -1,5 +1,8 @@
 # Windows PowerShell 5.1 driver for the ignored NTFS current-read integration test.
-param([string]$BrowserProbe)
+param(
+    [string]$BrowserProbe,
+    [ValidateSet('EventChild','VolumeActivity')][string]$ContinuityControl
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -20,8 +23,8 @@ function Require($condition, [string]$message) { if (-not $condition) { throw $m
 function Save([string]$name, $value) {
     [IO.File]::WriteAllText((Join-Path $evidence $name), ($value | ConvertTo-Json -Depth 20), $utf8)
 }
-function Fetch([string]$url, [string]$bearer='') {
-    $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get,$url)
+function Fetch([string]$url, [string]$bearer='', [Net.Http.HttpMethod]$method=[Net.Http.HttpMethod]::Get) {
+    $req = [Net.Http.HttpRequestMessage]::new($method,$url)
     if ($bearer) { $req.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer',$bearer) }
     try {
         $reply = $http.SendAsync($req).GetAwaiter().GetResult()
@@ -30,6 +33,70 @@ function Fetch([string]$url, [string]$bearer='') {
             return @{status=[int]$reply.StatusCode; body=($text | ConvertFrom-Json)}
         } finally { $reply.Dispose() }
     } finally { $req.Dispose() }
+}
+function MoveOutsideStore([string]$first, [string]$second, [int]$pairs) {
+    for ($i=0; $i -lt $pairs; $i++) {
+        [IO.File]::Move($first,$second)
+        [IO.File]::Move($second,$first)
+    }
+}
+function CheckContinuity([string]$control) {
+    $recovery=Fetch ($origin+'/api/derived-access/retry') $token ([Net.Http.HttpMethod]::Post)
+    Save 'recovery-request.json' $recovery
+    Require ($recovery.status -eq 200) 'Explicit rebuild request failed'
+    $publications=Join-Path $store 'derived\publications'
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ((Test-Path -LiteralPath $publications) -and @(Get-ChildItem -File -LiteralPath $publications).Count -eq 1) { break }
+        Start-Sleep -Milliseconds 150
+    } while ($watch.Elapsed.TotalSeconds -lt 60)
+    Save 'recovery-status.json' (Fetch ($origin+'/api/derived-access/status') $token)
+    Require ((Test-Path -LiteralPath $publications) -and @(Get-ChildItem -File -LiteralPath $publications).Count -eq 1) 'Expected one published generation'
+    $after=Fetch ($origin+$changes) $token
+    Save 'after-recovery.json' $after
+    Require ($after.status -eq 200) 'Published Changes read failed; see after-recovery.json'
+    $stamp=$after.body.projectionStamp
+    Require ($stamp -cmatch '^sha256:[a-f0-9]{64}$') 'Recovered Changes omitted its stamp'
+    $revision=$capture.revision
+    $exact=$origin+'/api/v2/changes/'+[uri]::EscapeDataString($capture.changeId)+'/revisions/'+[uri]::EscapeDataString($revision.revisionId)+'?artifactHash='+[uri]::EscapeDataString($revision.objectArtifactContentHash)
+
+    # A small rename outside the repository must preserve the exact read.
+    $first=Join-Path $base 'volume-activity-a'
+    $second=Join-Path $base 'volume-activity-b'
+    [IO.File]::Open($first,'CreateNew','Write','None').Dispose()
+    MoveOutsideStore $first $second 1
+    $positive=Fetch $exact $token
+    Save 'exact-with-unrelated-activity.json' $positive
+    Require ($positive.status -eq 200) 'Exact read after unrelated activity failed; see exact-with-unrelated-activity.json'
+    $doc=$positive.body
+    Require ($doc.schema -ceq 'pointbreak.review-change-revision' -and $doc.version -eq 1 -and $doc.projectionStamp -ceq $stamp -and $doc.changeId -ceq $capture.changeId -and $doc.revision.revisionId -ceq $revision.revisionId -and $doc.revision.objectArtifactContentHash -ceq $revision.objectArtifactContentHash -and $doc.revisionCurrency -ceq 'current') 'Exact read differs from the captured Revision or published generation'
+    Write-Output 'PASS exact current Revision after unrelated NTFS activity (HTTP 200)'
+
+    if ($control -ceq 'EventChild') {
+        # Removing our new file restores the directory contents, but leaves real journal evidence.
+        $probe=Join-Path $store 'events\continuity-probe.tmp'
+        [IO.File]::Open($probe,'CreateNew','Write','None').Dispose()
+        [IO.File]::Delete($probe)
+        $verdict='Changed'
+        $mechanism='continuous NTFS journal interval contains an event-carrier change'
+    } else {
+        # Each of 10,000 same-volume renames has an old-name and a new-name record.
+        MoveOutsideStore $first $second 5000
+        $verdict='Indeterminate'
+        $mechanism='NTFS journal byte work cap was exhausted'
+    }
+    $refusal=Fetch $exact $token
+    Save 'exact-after-control.json' $refusal
+    Require ($refusal.status -eq 503 -and $refusal.body.schema -ceq 'pointbreak.inspect-change-projection-error' -and $refusal.body.code -ceq 'projection_unstable' -and $refusal.body.retryable -eq $true) 'Expected retryable exact-route refusal; see exact-after-control.json'
+    $message=$refusal.body.message
+    Require ($message.Contains("verdict=$verdict, source_identity_matches=true, mechanism=$mechanism,")) ("Unexpected native refusal: "+$message)
+    $counts=[regex]::Match($message,'native_bytes_examined=([0-9]+), native_records_examined=([0-9]+)\)')
+    Require $counts.Success 'Missing native scan counts'
+    $bytes=[long]$counts.Groups[1].Value
+    $records=[long]$counts.Groups[2].Value
+    Require ($bytes -gt 0 -and $bytes -le 1MB -and $records -gt 0 -and $records -le 17476) 'Invalid bounded scan counts'
+    if ($control -ceq 'VolumeActivity') { Require ($bytes + 64KB -gt 1MB) 'Byte limit reported with capacity for another page' }
+    Write-Output ("PASS "+$control+" (HTTP 503): "+$message)
 }
 function DevTools([string]$method, $params=@{}) {
     $script:seq += 1
@@ -134,6 +201,10 @@ try {
         Require ($before.status -eq 503 -and $before.body.schema -ceq 'pointbreak.inspect-change-projection-error' -and $before.body.code -ceq 'projection_unstable' -and $before.body.retryable -eq $true -and $before.body.message -match 'projection absent; explicit rebuild required') 'Expected a retryable projection-absent response; see before-recovery.json'
         foreach ($path in @('derived','.pointbreak-derived','derived.rebuild.lock')) { Require (-not (Test-Path -LiteralPath (Join-Path $store $path))) 'Current read created recovery state' }
         Write-Output 'PASS before explicit recovery: HTTP 503 projection_unstable, projection absent'
+        if ($ContinuityControl) {
+            CheckContinuity $ContinuityControl
+            return
+        }
     }
     Require ($edge -and (Test-Path -LiteralPath $edge -PathType Leaf)) 'Bound Edge executable required'
     Require (-not (Test-Path -LiteralPath $profile)) 'Fresh browser profile required'

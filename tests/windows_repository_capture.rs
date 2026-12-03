@@ -367,9 +367,7 @@ fn interrupted_initial_capture_retains_repository_and_original_attempt() {
     println!("PASS repository, signed plan, artifact and original attempt survive completed retry");
 }
 
-#[test]
-#[ignore = "requires the normal Windows owner console, bound browser and a fresh NTFS fixture"]
-fn current_read_before_recovery_then_inspector_shows_captured_revision() {
+fn captured_current_fixture() -> (Fixture, Value) {
     let fixture = fresh_fixture("sqlite-wal-bodyless-v1");
     let store = fixture.repo.join(".git/pointbreak");
     let change = parse(&fixture.run("create", "enroll-empty", false, 0));
@@ -382,6 +380,56 @@ fn current_read_before_recovery_then_inspector_shows_captured_revision() {
     assert_eq!(change["changeId"], capture["changeId"]);
     assert_eq!(capture["complete"], true);
     assert!(!store.join("derived").exists());
+    (fixture, capture)
+}
+
+fn run_current_inspector(control: Option<&str>) {
+    let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let driver =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/windows-current-inspector.ps1");
+    let mut command = Command::new(ps);
+    command
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+        .arg(driver);
+    if let Some(control) = control {
+        command.args(["-ContinuityControl", control]);
+    }
+    let status = command
+        .env("POINTBREAK_NTFS_PRODUCT", env!("CARGO_BIN_EXE_pointbreak"))
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "see retained owner-console Inspector diagnostics"
+    );
+}
+
+fn check_exact_read_continuity(control: &str) {
+    let (fixture, _) = captured_current_fixture();
+    let events = fixture.repo.join(".git/pointbreak/events");
+    let before = files(&events);
+    run_current_inspector(Some(control));
+    assert_eq!(files(&events), before);
+}
+
+#[test]
+#[ignore = "requires the normal Windows owner console and a fresh NTFS fixture"]
+fn exact_read_refuses_an_event_directory_change() {
+    check_exact_read_continuity("EventChild");
+}
+
+#[test]
+#[ignore = "requires the normal Windows owner console and a fresh NTFS fixture"]
+fn exact_read_reports_the_ntfs_scan_limit_under_unrelated_activity() {
+    check_exact_read_continuity("VolumeActivity");
+}
+
+#[test]
+#[ignore = "requires the normal Windows owner console, bound browser and a fresh NTFS fixture"]
+fn current_read_before_recovery_then_inspector_shows_captured_revision() {
+    let (fixture, capture) = captured_current_fixture();
+    let store = fixture.repo.join(".git/pointbreak");
     let parents = ["operations", "artifacts/objects", "events"];
     let immutable = || {
         parents
@@ -394,20 +442,7 @@ fn current_read_before_recovery_then_inspector_shows_captured_revision() {
     let identities = ids(&paths);
     let ledger =
         owned_capture_ledger::capture_ledger_snapshot(&store, &fixture.evidence, "before-read");
-    let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let driver =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/windows-current-inspector.ps1");
-    let status = Command::new(ps)
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
-        .arg(driver)
-        .env("POINTBREAK_NTFS_PRODUCT", env!("CARGO_BIN_EXE_pointbreak"))
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "see retained owner-console browser diagnostics"
-    );
+    run_current_inspector(None);
     let report: Value =
         serde_json::from_slice(&fs::read(fixture.evidence.join("inspector-result.json")).unwrap())
             .unwrap();

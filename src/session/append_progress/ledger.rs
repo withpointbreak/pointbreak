@@ -1175,7 +1175,14 @@ fn accept_check(anchor: &JournalChangeStamp, check: &JournalChangeCheck) -> Resu
         return Err(refuse("observation absent"));
     };
     if check.verdict != JournalChangeVerdict::Stable || a != b {
-        return Err(refuse("native continuation not stable"));
+        return Err(refuse(&format!(
+            "native continuation not stable (verdict={:?}, source_identity_matches={}, mechanism={}, native_bytes_examined={}, native_records_examined={})",
+            check.verdict,
+            a == b,
+            check.mechanism,
+            check.native_bytes_examined,
+            check.native_records_examined
+        )));
     }
     Ok(())
 }

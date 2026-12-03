@@ -22,6 +22,19 @@ enum ContinuityFailure {
     CursorOutsideRetainedInterval,
 }
 
+#[cfg(windows)]
+impl ContinuityFailure {
+    fn mechanism(self) -> &'static str {
+        match self {
+            Self::SourceIdentityChanged => "NTFS volume or events-directory identity changed",
+            Self::JournalIdentityChanged => "NTFS journal identity changed",
+            Self::CursorOutsideRetainedInterval => {
+                "saved NTFS journal cursor is outside the retained interval"
+            }
+        }
+    }
+}
+
 fn validate_continuity(
     before: &super::JournalNativeCursor,
     current: &super::JournalNativeCursor,
@@ -328,19 +341,12 @@ mod native {
         if let Err(failure) =
             validate_continuity(before_cursor, &current.cursor, current.retained_start_usn)
         {
-            let (verdict, mechanism) = match failure {
-                ContinuityFailure::SourceIdentityChanged => (
-                    JournalChangeVerdict::Changed,
-                    "NTFS volume or events-directory identity changed",
-                ),
-                ContinuityFailure::JournalIdentityChanged => (
-                    JournalChangeVerdict::Indeterminate,
-                    "NTFS journal identity changed",
-                ),
-                ContinuityFailure::CursorOutsideRetainedInterval => (
-                    JournalChangeVerdict::Indeterminate,
-                    "saved NTFS journal cursor is outside the retained interval",
-                ),
+            let verdict = match failure {
+                ContinuityFailure::SourceIdentityChanged => JournalChangeVerdict::Changed,
+                ContinuityFailure::JournalIdentityChanged
+                | ContinuityFailure::CursorOutsideRetainedInterval => {
+                    JournalChangeVerdict::Indeterminate
+                }
             };
             return Ok(JournalChangeCheck {
                 after: current.stamp,
@@ -348,7 +354,7 @@ mod native {
                 native_bytes_examined: 0,
                 native_records_examined: 0,
                 relevant_file_references: Vec::new(),
-                mechanism: mechanism.to_owned(),
+                mechanism: failure.mechanism().to_owned(),
             });
         }
         read_interval(
@@ -585,12 +591,12 @@ mod native {
                     "missing native cursor".into(),
                 ));
             };
-            if validate_continuity(previous, cursor, self.0.retained_start_usn).is_err() {
+            if let Err(failure) = validate_continuity(previous, cursor, self.0.retained_start_usn) {
                 return Ok(indeterminate(
                     self.0.stamp.clone(),
                     0,
                     0,
-                    "retained journal continuity failed".into(),
+                    failure.mechanism().into(),
                 ));
             }
             read_retained_interval(
