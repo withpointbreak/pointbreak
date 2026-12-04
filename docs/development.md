@@ -293,9 +293,9 @@ assigned and retained by the operator through `POINTBREAK_NATIVE_ENTRY_ROOT` and
 suite nor `just test-full` runs the ignored roundtrip; passing either suite does not establish
 native enrollment qualification.
 
-### Private Change creation and capture on macOS
+### Private Change creation and capture
 
-The macOS-only `__owned-change-v1 <enrollment-request-hex> <mode> change create ...`
+On macOS and Windows, the `__owned-change-v1 <enrollment-request-hex> <mode> change create ...`
 entry selects a disposable whole-command owner before the real CLI parser and signing
 handler. Modes are `enroll-empty`, `resume`, and the diagnostic
 `resume-cut-after-presence` (exit79 after the durable presence proof and SQL-owner finish,

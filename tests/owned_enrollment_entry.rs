@@ -109,7 +109,8 @@ fn owned_enrollment_binary_roundtrip() {
 }
 #[test]
 fn private_bootstrap_refuses_before_key_or_root_access() {
-    let root = std::env::temp_dir().join("pointbreak-native-uncreated-bootstrap-20260926");
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("uncreated");
     let key = root.join("absent-key");
     assert!(!root.exists());
     assert!(!key.exists());
@@ -123,22 +124,15 @@ fn private_bootstrap_refuses_before_key_or_root_access() {
     assert!(!root.exists());
     assert!(!key.exists());
 
-    // macOS rejects this version before data work or repository/native acquisition.
-    // Windows rejects the unsupported private entry before reading the request.
+    // Both supported hosts validate the request version before opening the repository.
     let data_input = json!({"version":0,"repository":root,"requestId":"1".repeat(64),
         "enrollmentActor":"actor:consumer-test","operation":"identity"});
     let data_rejected = invoke("__owned-data-v1", &data_input);
     assert_eq!(data_rejected.status.code(), Some(2));
     assert!(data_rejected.stdout.is_empty());
-    #[cfg(target_os = "macos")]
-    assert!(
-        String::from_utf8_lossy(&data_rejected.stderr)
-            .contains("owned_process_required; invalid data request")
-    );
-    #[cfg(windows)]
-    assert!(
-        String::from_utf8_lossy(&data_rejected.stderr)
-            .contains("owned_process_required; native data entry unsupported on this platform")
+    assert_eq!(
+        String::from_utf8_lossy(&data_rejected.stderr).trim(),
+        "owned_process_required; invalid data request"
     );
     assert!(!root.exists());
     assert!(!key.exists());
