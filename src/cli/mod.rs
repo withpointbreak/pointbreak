@@ -213,9 +213,11 @@ fn dispatch_owned_change(
     pointbreak::git::validate_backend_selector()?;
     match cli.command {
         Command::Change(args) => change::run_owned_mutation(args, stdout, stderr),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         Command::Observation(args) => observation::run_owned(*args, stdout, stderr),
-        _ => Err("private owner admits only change create or capture".into()),
+        _ => {
+            Err("private owner admits only change create, change capture or observation add".into())
+        }
     }
 }
 

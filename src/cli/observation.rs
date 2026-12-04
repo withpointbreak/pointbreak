@@ -203,7 +203,7 @@ pub(super) fn run(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn run_owned(
     args: ObservationArgs,
     stdout: &mut dyn Write,

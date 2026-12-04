@@ -220,3 +220,8 @@ the ledger snapshots, exact A and B responses and screenshots. The launcher bind
 fixture signer from the same feature-enabled libtest through `POINTBREAK_CONSUMER_LIBTEST`.
 The consolidation case signs separate observations on A and B, resumes C between its two
 supersession events, and opens C and both historical exact views at one recovered stamp.
+
+The Windows signed observation case uses the product's `observation add` command with
+a separate reviewer key. It interrupts the append to A, retries it, and replaces A with B.
+The `ObservationAdd` control checks both exact Revision views after recovery. The retained
+ledger records the reviewer's original append attempt.

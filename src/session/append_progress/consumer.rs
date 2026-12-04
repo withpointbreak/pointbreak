@@ -98,7 +98,7 @@ impl Drop for OwnedChangeCommand {
 ///
 /// # Safety
 /// The caller owns the entire disposable process and must run only the audited
-/// Change create/capture or macOS observation add handler while this value lives. No embedding host,
+/// Change create/capture or observation add handler while this value lives. No embedding host,
 /// sibling operation or background worker may need continued execution. The
 /// terminal callback must exit immediately without unwinding. Arguments or
 /// environment alone never grant this authority.
@@ -204,7 +204,7 @@ pub(in crate::session) struct CaptureAnchor {
     pub prefix: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn observation_operation_id(event_key: &str) -> String {
     format!(
         "observation-operation:{}",

@@ -326,14 +326,16 @@ set and records one supersession per distinct predecessor in canonical order. Re
 the same cursor, operation and captured content. After recovery, only the named predecessors
 have been superseded. Their review evidence stays on the original exact Revisions.
 
-On macOS, the same private entry in `resume` mode admits `observation add` with
+On macOS and Windows, the same private entry in `resume` mode admits `observation add` with
 a captured `--review-cursor`, `--track`, `--title` and explicit `--sign-key`.
 This slice supports Revision-level observations with inline or absent bodies.
 The first write verifies the cursor and reads the selected proposal by its exact key.
 Retry with the original cursor, signing key and inputs. The retained signed event and
 admission let an interrupted append settle even while ordinary reads are stale.
 The completed duplicate reports the existing observation. Explicit recovery makes
-the observation visible on its original Revision in Inspector.
+the observation visible on its original Revision in Inspector. On NTFS the writer retains
+the operations directory and flushes the signed plan, its directory and the enrolled store
+before settlement. A competing handle that denies the required write access refuses retry.
 
 The private stderr `private-change-ack:` diagnostic reports the actual authority outcome,
 append settlement and derived availability. The public Change operation receipt is unchanged.

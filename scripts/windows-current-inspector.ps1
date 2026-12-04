@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1 driver for the ignored NTFS current-read integration test.
 param(
     [string]$BrowserProbe,
-    [ValidateSet('EventChild','VolumeActivity','RecoverVolume','RecoverEvent','Replacement','Parallel','Consolidation')][string]$ContinuityControl
+    [ValidateSet('EventChild','VolumeActivity','RecoverVolume','RecoverEvent','Replacement','Parallel','Consolidation','ObservationAdd')][string]$ContinuityControl
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -332,10 +332,10 @@ try {
         $consolidationCase=$ContinuityControl -ceq 'Consolidation'
         $peer=$null
         $peerEvent=$null
-        $advanceCase=$ContinuityControl -in @('Replacement','Parallel','Consolidation')
+        $advanceCase=$ContinuityControl -in @('Replacement','Parallel','Consolidation','ObservationAdd')
         if ($advanceCase) {
             $original=$capture
-            $captureName=$ContinuityControl.ToLowerInvariant()+'-b.stdout'
+            $captureName=if ($ContinuityControl -ceq 'ObservationAdd') {'replacement-b.stdout'} else {$ContinuityControl.ToLowerInvariant()+'-b.stdout'}
             if ($consolidationCase) {
                 $captureName='consolidation-c.stdout'
                 $peer=Get-Content -Raw -LiteralPath (Join-Path $evidence 'parallel-b.stdout') | ConvertFrom-Json
@@ -370,7 +370,7 @@ try {
         if ($advanceCase) {
             Require ($before.status -eq 503 -and $before.body.code -ceq 'projection_unstable' -and $before.body.retryable -eq $true) 'Expected the previous projection to refuse a current read'
             $priorPublications=@(Get-ChildItem -File -LiteralPath (Join-Path $store 'derived\publications'))
-            $priorCount=if ($consolidationCase) {2} else {1}
+            $priorCount=if ($consolidationCase -or $ContinuityControl -ceq 'ObservationAdd') {2} else {1}
             Require ($priorPublications.Count -eq $priorCount) 'Unexpected publication count before explicit recovery'
             $priorHashes=@{}
             foreach ($publication in $priorPublications) { $priorHashes[$publication.FullName]=(Get-FileHash -LiteralPath $publication.FullName).Hash }
@@ -379,7 +379,7 @@ try {
             foreach ($path in @('derived','.pointbreak-derived','derived.rebuild.lock')) { Require (-not (Test-Path -LiteralPath (Join-Path $store $path))) 'Current read created recovery state' }
             Write-Output 'PASS before explicit recovery: HTTP 503 projection_unstable, projection absent'
         }
-        if ($ContinuityControl -and $ContinuityControl -notin @('RecoverVolume','Replacement','Parallel','Consolidation')) {
+        if ($ContinuityControl -and $ContinuityControl -notin @('RecoverVolume','Replacement','Parallel','Consolidation','ObservationAdd')) {
             CheckContinuity $ContinuityControl
             $caseCompleted=$true
             return

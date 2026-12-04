@@ -1,4 +1,4 @@
-//! One signed Revision-level observation on an explicitly enrolled macOS repository.
+//! One signed Revision-level observation on an explicitly enrolled repository.
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -55,7 +55,16 @@ pub(super) fn record(options: ObservationAddOptions) -> Result<ObservationAddRes
         ));
     }
     let repo = crate::git::git_worktree_root(&options.repo)?;
+    #[cfg(target_os = "macos")]
+    let admission_repo = repo.as_path();
+    // Admit the caller's NTFS worktree root. Git can spell the same root as a DOS path.
+    #[cfg(windows)]
+    let admission_repo = options.repo.as_path();
     let store = crate::paths::CommonDirPaths::resolve(&repo)?.store_dir();
+    #[cfg(windows)]
+    let store = store
+        .canonicalize()
+        .map_err(|e| ShoreError::Message(format!("resolve observation store: {e}")))?;
     let writer = writer_from_options(&repo, options.actor_id.as_ref());
     let signer = options.signing.required_progress_signer()?;
     let revision = &cursor.revision.revision_id;
@@ -79,7 +88,7 @@ pub(super) fn record(options: ObservationAddOptions) -> Result<ObservationAddRes
         None
     } else {
         Some(with_cursor_admission(
-            &repo,
+            admission_repo,
             writer.actor_id.as_str(),
             token,
             |context, anchor| {
@@ -110,10 +119,12 @@ pub(super) fn record(options: ObservationAddOptions) -> Result<ObservationAddRes
             },
         )?)
     };
-    let consumer = Consumer::begin(&repo, signer, writer.clone())?;
+    let consumer = Consumer::begin(admission_repo, signer, writer.clone())?;
     if consumer.store_dir() != store {
         return Err(invalid("observation store changed"));
     }
+    #[cfg(windows)]
+    let consumer = consumer.with_preparation_directories(false)?;
     let plan = match admission {
         Some((anchor, journal)) => {
             let event = prepared.event(journal, writer, current_timestamp(), &options.signing)?;
@@ -182,7 +193,14 @@ pub(super) fn record(options: ObservationAddOptions) -> Result<ObservationAddRes
     for file in &barriers {
         consumer.sync_preparation(file)?;
     }
-    consumer.finish_preparation(&repo, &op, events, &[path], &barriers, Some(plan.anchor))?;
+    consumer.finish_preparation(
+        admission_repo,
+        &op,
+        events,
+        &[path],
+        &barriers,
+        Some(plan.anchor),
+    )?;
     let write = EventStore::open(&store).record_event_once_acknowledged(&plan.event)?;
     let (_, settled, _) = take_append_result()?;
     if !settled {

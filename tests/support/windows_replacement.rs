@@ -117,16 +117,7 @@ fn advance_command(
 #[test]
 #[ignore = "requires the bound normal Windows owner console, Edge and one fresh NTFS fixture"]
 fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
-    interrupted_retry(AdvanceCase {
-        intent: "replace",
-        operation: "change-operation:ntfs-replace-b",
-        summary: "replacement B",
-        source: "replacement B includes checksum verification\n",
-        schema: "pointbreak.owned-replacement-plan.v1",
-        event_count: 3,
-        receipt: "replacement-b",
-        inspector: "Replacement",
-    });
+    interrupted_retry(REPLACE);
 }
 
 #[test]
@@ -134,6 +125,17 @@ fn interrupted_retry_keeps_review_evidence_on_a_and_shows_b_as_current() {
 fn interrupted_parallel_retry_keeps_both_current_and_review_evidence_on_a() {
     interrupted_retry(PARALLEL);
 }
+
+const REPLACE: AdvanceCase = AdvanceCase {
+    intent: "replace",
+    operation: "change-operation:ntfs-replace-b",
+    summary: "replacement B",
+    source: "replacement B includes checksum verification\n",
+    schema: "pointbreak.owned-replacement-plan.v1",
+    event_count: 3,
+    receipt: "replacement-b",
+    inspector: "Replacement",
+};
 
 const PARALLEL: AdvanceCase = AdvanceCase {
     intent: "parallel",
@@ -319,3 +321,6 @@ fn interrupted_retry(case: AdvanceCase) {
 
 #[path = "windows_consolidation.rs"]
 mod consolidation;
+
+#[path = "windows_observation.rs"]
+mod observation;

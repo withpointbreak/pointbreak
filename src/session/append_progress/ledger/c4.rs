@@ -1219,7 +1219,7 @@ pub(in crate::session::append_progress) fn validate_capture_prefix(
     let supported = kinds.next() == Some(WorkObjectProposed)
         && kinds.next() == Some(ChangeMembershipAsserted)
         && kinds.all(|kind| kind == ChangeRevisionRelationAsserted);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let supported = supported
         || matches!(events, [event] if
         event.event_type == crate::session::event::EventType::ReviewObservationRecorded

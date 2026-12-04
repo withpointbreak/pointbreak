@@ -181,11 +181,11 @@ pub struct ObservationAddResult {
     pub diagnostics: Vec<ProjectionDiagnostic>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod owned;
 
 pub fn record_observation(options: ObservationAddOptions) -> Result<ObservationAddResult> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if crate::session::append_progress::consumer::selected() {
         return owned::record(options);
     }

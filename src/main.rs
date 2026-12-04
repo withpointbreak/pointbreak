@@ -353,7 +353,7 @@ fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     }
     if arguments.len() < 4 {
         eprintln!(
-            "private Change entry requires request, enroll-empty/resume, then change create/capture arguments"
+            "private repository entry requires a request, enrollment mode and command arguments"
         );
         return ExitCode::from(2);
     }
@@ -368,7 +368,7 @@ fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
         return ExitCode::from(2);
     }
     // SAFETY: selection precedes parsing and any worker/native setup. The only
-    // dispatch below admits synchronous Change mutations and the macOS signed observation writer.
+    // dispatch below admits synchronous Change mutations and the signed observation writer.
     let owner = unsafe {
         pointbreak::session::enter_owned_change_command(
             request.to_owned(),
