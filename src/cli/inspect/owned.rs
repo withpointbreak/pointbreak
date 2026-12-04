@@ -606,6 +606,9 @@ impl Supervisor {
             });
         // Cached data status is an observation, never fresh authority.
         doc["servingCurrent"] = false.into();
+        if doc["availability"] == "current" {
+            doc["availability"] = "unavailable".into();
+        }
         doc["child"] = serde_json::json!({"epoch":state.epoch,"operation":state.active,"requestId":state.active_request,"lastCompletedRequestId":state.last_request,"lastCompletedKind":state.last_kind,"lastCompletedOutcome":state.last_outcome,
             "observationOnly":true,"observationPending":state.status_pending,
             "observedAtUnixMilliseconds":state.observed_at.and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_millis() as u64),
@@ -1123,5 +1126,11 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(value["servingCurrent"], false);
         assert_eq!(value["child"]["epoch"], 0);
+        lock(&supervisor.state).cached =
+            Some(serde_json::json!({"availability":"current","servingCurrent":true}));
+        let cached = supervisor.status();
+        let value: serde_json::Value = serde_json::from_slice(&cached.body).unwrap();
+        assert_eq!(value["servingCurrent"], false);
+        assert_eq!(value["availability"], "unavailable");
     }
 }
