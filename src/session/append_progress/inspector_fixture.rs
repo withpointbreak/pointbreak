@@ -117,6 +117,83 @@ fn cosign(key: &std::path::Path, target: &ShoreEvent, ordinal: usize) -> ShoreEv
     )
 }
 
+/// Sign an observation for a Revision produced by the real capture command.
+#[test]
+#[ignore = "requires a disposable enrolled capture and its signing key"]
+fn sign_captured_observation() {
+    write_captured_observation(
+        "capture-a.json",
+        "observation.json",
+        "Verify the checksum on revision A",
+    );
+}
+
+#[test]
+#[ignore = "requires a disposable enrolled parallel capture and its signing key"]
+fn sign_captured_peer_observation() {
+    write_captured_observation(
+        "capture-b.json",
+        "observation-b.json",
+        "Verify the independent checksum on revision B",
+    );
+}
+
+fn write_captured_observation(input_name: &str, output_name: &str, title: &str) {
+    use crate::session::workflow::observation::add::{ObservationIdMaterial, build_observation_id};
+    let parent = PathBuf::from(std::env::var_os("POINTBREAK_CONSUMER_FIXTURE").unwrap());
+    assert_eq!(std::fs::canonicalize(&parent).unwrap(), parent);
+    let input: Value =
+        serde_json::from_slice(&std::fs::read(parent.join(input_name)).unwrap()).unwrap();
+    let revision: RevisionId =
+        serde_json::from_value(input["revision"]["revisionId"].clone()).unwrap();
+    let track = TrackId::new("agent:inspector-fixture");
+    let target = ReviewTargetRef::Revision {
+        revision_id: revision.clone(),
+    };
+    let id = build_observation_id(ObservationIdMaterial {
+        track_id: &track,
+        target: &target,
+        title,
+        body_content_hash: None,
+        body_content_type: None,
+        tags: &[],
+        confidence: None,
+        supersedes_observation_ids: &[],
+        responds_to_observation_ids: &[],
+        writer_actor_id: "actor:consumer-test",
+    })
+    .unwrap();
+    let event = signed(
+        &parent.join("home/keys/consumer"),
+        EventTarget::for_revision(
+            JournalId::new("journal:default"),
+            revision.clone(),
+            Some(track.clone()),
+        )
+        .unwrap(),
+        ReviewObservationRecordedPayload::idempotency_key(&revision, &track, id.as_str()),
+        ReviewObservationRecordedPayload {
+            observation_id: id,
+            target,
+            title: title.into(),
+            body: None,
+            body_content_type: Default::default(),
+            body_artifact_path: None,
+            body_byte_size: None,
+            body_content_hash: None,
+            tags: vec![],
+            confidence: None,
+            supersedes_observation_ids: vec![],
+            responds_to_observation_ids: vec![],
+        },
+        1,
+    );
+    std::fs::File::create_new(parent.join(output_name))
+        .unwrap()
+        .write_all(&serde_json::to_vec_pretty(&event).unwrap())
+        .unwrap();
+}
+
 #[test]
 #[ignore = "fixture construction only after exact composed caller review and runtime admission"]
 fn prepare_owned_inspector_seed() {

@@ -2,11 +2,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::canonical_hash::canonical_json_bytes;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use crate::canonical_hash::sha256_json_hex;
 use crate::error::{Result, ShoreError};
 use crate::session::store::backend::JournalChangeStamp;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use crate::session::store::capabilities::AuthorityCursorV2;
 
 /// Shared derived-access loops also run on platforms without an owned process.
@@ -48,7 +48,7 @@ fn refused() -> ShoreError {
 }
 
 impl ProgressProjectionBindingV1 {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn from_observation(
         observed: &crate::session::append_progress::ProgressReadFence,
         generation_id: &str,
@@ -119,7 +119,7 @@ impl ProgressProjectionBindingV1 {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn validate(
         &self,
         observed: &crate::session::append_progress::ProgressReadFence,

@@ -1,11 +1,21 @@
 #![cfg(all(feature = "experimental-enrolled-progress", target_os = "macos"))]
 
+#[path = "support/owned_capture_ledger.rs"]
+mod owned_capture_ledger;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use owned_capture_ledger::capture_ledger_snapshot;
 use serde_json::Value;
+
+#[path = "support/c5_owned_batch.rs"]
+mod c5_owned_batch;
+
+#[cfg(feature = "longitudinal-counting")]
+#[path = "support/enrolled_replacement.rs"]
+mod enrolled_replacement;
 
 #[path = "support/owned_inspector_controls.rs"]
 mod inspector_controls;
@@ -950,3 +960,407 @@ fn owned_change_create_real_command_roundtrip() {
         assert_eq!(files(&store.join("events")), interrupted_events);
     }
 }
+
+// C4 admission may reconstruct SQLite's transient WAL index after the cut.
+// This oracle permits only the observed iChange reset and its checksums;
+// database/WAL bytes, all other SHM bytes, and every identity remain exact.
+fn wal_index_checksum(header: &[u8]) -> [u32; 2] {
+    let mut sum = [0u32; 2];
+    for pair in header[..40].as_chunks::<8>().0 {
+        let first = u32::from_ne_bytes(pair[..4].try_into().unwrap());
+        let second = u32::from_ne_bytes(pair[4..].try_into().unwrap());
+        sum[0] = sum[0].wrapping_add(first).wrapping_add(sum[1]);
+        sum[1] = sum[1].wrapping_add(second).wrapping_add(sum[0]);
+    }
+    sum
+}
+fn valid_wal_index_reset(before: &[u8], after: &[u8]) -> bool {
+    if before.len() != 32768 || after.len() != before.len() {
+        return false;
+    }
+    for bytes in [before, after] {
+        if bytes[..48] != bytes[48..96]
+            || bytes[12] != 1 // isInit
+            || u32::from_ne_bytes(bytes[..4].try_into().unwrap()) != 3007000
+        {
+            return false;
+        }
+        let checksum = wal_index_checksum(bytes);
+        if bytes[40..44] != checksum[0].to_ne_bytes() || bytes[44..48] != checksum[1].to_ne_bytes()
+        {
+            return false;
+        }
+    }
+    u32::from_ne_bytes(before[8..12].try_into().unwrap()) > 0
+        && after[8..12] == [0; 4]
+        && before
+            .iter()
+            .zip(after)
+            .enumerate()
+            .all(|(offset, (a, b))| {
+                matches!(offset, 8..=11 | 40..=47 | 56..=59 | 88..=95) || a == b
+            })
+}
+fn capture_refusal_preserves_tree(before: &TreeObjects, after: &TreeObjects) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    let mut resets = 0;
+    for (path, old) in before {
+        let Some(new) = after.get(path) else {
+            return false;
+        };
+        if old == new {
+            continue;
+        }
+        let components: Vec<_> = path.iter().collect();
+        let ledger_index = components.len() == 4
+            && components[0] == "append-progress"
+            && components[1] == "incarnations"
+            && components[2].to_str().is_some_and(|name| {
+                name.len() == 64
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            && components[3] == "ledger.sqlite-shm";
+        if !ledger_index
+            || (old.0, old.1, old.2) != (new.0, new.1, new.2)
+            || !valid_wal_index_reset(&old.3, &new.3)
+        {
+            return false;
+        }
+        resets += 1;
+    }
+    resets <= 1
+}
+fn assert_capture_refusal_preserves_tree(before: &TreeObjects, after: &TreeObjects) {
+    // Never print file contents (or keys) in failure diagnostics.
+    let changed_paths: Vec<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    assert!(
+        capture_refusal_preserves_tree(before, after),
+        "capture refusal changed protected store objects: {changed_paths:?}"
+    );
+}
+#[test]
+fn capture_refusal_oracle_only_allows_valid_wal_index_reset() {
+    let shm = PathBuf::from(format!(
+        "append-progress/incarnations/{}/ledger.sqlite-shm",
+        "a".repeat(64)
+    ));
+    let make_index = |change: u32| {
+        let mut bytes = vec![0; 32768];
+        bytes[..4].copy_from_slice(&3007000u32.to_ne_bytes());
+        bytes[8..12].copy_from_slice(&change.to_ne_bytes());
+        bytes[12] = 1;
+        let checksum = wal_index_checksum(&bytes);
+        bytes[40..44].copy_from_slice(&checksum[0].to_ne_bytes());
+        bytes[44..48].copy_from_slice(&checksum[1].to_ne_bytes());
+        bytes.copy_within(..48, 48);
+        bytes
+    };
+    let before = BTreeMap::from([
+        (shm.clone(), (1, 2, 0o100600, make_index(1))),
+        (PathBuf::from("ledger.sqlite"), (1, 3, 0o100600, vec![1])),
+        (
+            PathBuf::from("ledger.sqlite-wal"),
+            (1, 4, 0o100600, vec![2]),
+        ),
+    ]);
+    let mut after = before.clone();
+    after.get_mut(&shm).unwrap().3 = make_index(0);
+    assert!(capture_refusal_preserves_tree(&before, &before));
+    assert!(capture_refusal_preserves_tree(&before, &after));
+    for offset in [0, 8, 12, 16, 40, 48, 96, 32767] {
+        let mut damaged = after.clone();
+        damaged.get_mut(&shm).unwrap().3[offset] ^= 1;
+        assert!(!capture_refusal_preserves_tree(&before, &damaged));
+    }
+    for path in [
+        &shm,
+        Path::new("ledger.sqlite"),
+        Path::new("ledger.sqlite-wal"),
+    ] {
+        let mut replaced = after.clone();
+        replaced.get_mut(path).unwrap().1 += 1;
+        assert!(!capture_refusal_preserves_tree(&before, &replaced));
+        let mut mutated = after.clone();
+        mutated.get_mut(path).unwrap().3.push(0);
+        assert!(!capture_refusal_preserves_tree(&before, &mutated));
+    }
+    let mut missing = after.clone();
+    missing.remove(&shm);
+    assert!(!capture_refusal_preserves_tree(&before, &missing));
+    let mut extra = after.clone();
+    extra.insert(PathBuf::from("new-event"), (1, 5, 0o100600, vec![0]));
+    assert!(!capture_refusal_preserves_tree(&before, &extra));
+    let mut incremented = after.clone();
+    incremented.get_mut(&shm).unwrap().3 = make_index(2);
+    assert!(!capture_refusal_preserves_tree(&before, &incremented));
+}
+
+fn capture_args(repo: &Path, key: &Path, operation: &str, nonce: &str) -> Vec<String> {
+    vec![
+        "change".into(),
+        "capture".into(),
+        "--repo".into(),
+        repo.display().to_string(),
+        "--operation-id".into(),
+        format!("change-operation:{operation}"),
+        "--initial-nonce".into(),
+        nonce.into(),
+        "--include-untracked".into(),
+        "--summary".into(),
+        "real owned capture".into(),
+        "--sign-key".into(),
+        key.display().to_string(),
+        "--format".into(),
+        "json".into(),
+    ]
+}
+
+#[test]
+#[ignore = "exact composed review and coordinator native readiness required; assigned empty retained parent"]
+fn owned_change_capture_real_source_retry_and_recovery() {
+    let parent = PathBuf::from(
+        std::env::var_os("POINTBREAK_CONSUMER_FIXTURE").expect("assigned fresh parent"),
+    );
+    assert!(parent.is_absolute() && parent.is_dir());
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    let repo = parent.join("repo");
+    let home = parent.join("home");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let git = Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["init", "--quiet"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(git.status.success(), "{git:?}");
+    std::fs::create_dir(home.join("keys")).unwrap();
+    let key = pointbreak::keys::generate_key_in(
+        &home.join("keys"),
+        &pointbreak::keys::KeyName::parse("consumer").unwrap(),
+    )
+    .unwrap();
+    let nonce = "71".repeat(32);
+    let first = success(&invoke(
+        &home,
+        "sqlite-wal-bodyless-v1",
+        &owned(
+            "enroll-empty",
+            &args(&repo, key.private_key_path(), "real-create", &nonce),
+        ),
+    ));
+    std::fs::write(repo.join("actual.txt"), b"real source capture\n").unwrap();
+    let capture = capture_args(&repo, key.private_key_path(), "real-capture", &nonce);
+    let store = repo.join(".git/pointbreak");
+    // Two interruptions advance through the same frozen plan: the second retry
+    // must settle proposal first, then stop with declaration PROVED_PRESENT.
+    let mut interrupted = Vec::new();
+    for expected_events in [4, 5] {
+        let cut = invoke(
+            &home,
+            "sqlite-wal-bodyless-v1",
+            &owned("resume-cut-after-presence", &capture),
+        );
+        assert_eq!(cut.status.code(), Some(79));
+        assert_eq!(files(&store.join("events")).len(), expected_events);
+        let snapshot =
+            capture_ledger_snapshot(&store, &parent, &format!("after-cut-{expected_events}"));
+        assert_eq!(snapshot["phase"], "PROVED_PRESENT");
+        assert_eq!(snapshot["obligation"]["nextHead"], expected_events - 2);
+        interrupted.push(snapshot);
+    }
+    // A changed source must refuse before retry's first append can settle the
+    // retained declaration obligation. Preserve authoritative bytes and identities.
+    let pending = tree_bytes(&store);
+    std::fs::write(
+        repo.join("actual.txt"),
+        b"changed while later obligation pending\n",
+    )
+    .unwrap();
+    let mismatch = invoke(&home, "sqlite-wal-bodyless-v1", &owned("resume", &capture));
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("exact source changed"));
+    assert_capture_refusal_preserves_tree(&pending, &tree_bytes(&store));
+    std::fs::write(repo.join("actual.txt"), b"real source capture\n").unwrap();
+    let original_plans = files(&store.join("operations"));
+    let plan = original_plans
+        .values()
+        .filter_map(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .find(|plan| plan["captureRevision"].is_object())
+        .unwrap();
+    let artifact_hash = plan["captureRevision"]["objectArtifactContentHash"]
+        .as_str()
+        .unwrap();
+    let artifact_hash = artifact_hash
+        .strip_prefix("sha256:")
+        .expect("validated content hash");
+    assert_eq!(artifact_hash.len(), 64);
+    assert!(
+        artifact_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    let artifact = store
+        .join("artifacts/objects")
+        .join(format!("{artifact_hash}.json"));
+    let original_artifact = std::fs::read(&artifact).unwrap();
+    std::fs::write(parent.join("original-artifact.json"), &original_artifact).unwrap();
+    std::fs::write(
+        parent.join("invalid-artifact.json"),
+        b"invalid artifact fixture\n",
+    )
+    .unwrap();
+    std::fs::write(&artifact, b"invalid artifact fixture\n").unwrap();
+    let invalid_artifact_state = tree_bytes(&store);
+    let artifact_refusal = invoke(&home, "sqlite-wal-bodyless-v1", &owned("resume", &capture));
+    assert!(!artifact_refusal.status.success());
+    assert_capture_refusal_preserves_tree(&invalid_artifact_state, &tree_bytes(&store));
+    std::fs::write(&artifact, &original_artifact).unwrap();
+    let mut changed_request = capture.clone();
+    let summary = changed_request
+        .iter()
+        .position(|arg| arg == "--summary")
+        .unwrap()
+        + 1;
+    changed_request[summary] = "different retained request".into();
+    let changed = invoke(
+        &home,
+        "sqlite-wal-bodyless-v1",
+        &owned("resume", &changed_request),
+    );
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("different Change inputs"));
+    assert_capture_refusal_preserves_tree(&pending, &tree_bytes(&store));
+    let captured = success(&invoke(
+        &home,
+        "sqlite-wal-bodyless-v1",
+        &owned("resume", &capture),
+    ));
+    assert_eq!(
+        captured["schema"],
+        "pointbreak.owned-change-capture-receipt.v1"
+    );
+    assert_eq!(captured["changeId"], first["changeId"]);
+    assert_eq!(captured["complete"], true);
+    assert_eq!(captured["events"].as_array().unwrap().len(), 3);
+    assert_eq!(captured["events"][0]["outcome"], "existing");
+    assert_eq!(captured["events"][1]["outcome"], "existing");
+    assert_eq!(captured["events"][2]["outcome"], "created");
+    assert!(captured.get("reviewCursor").is_none());
+    assert_eq!(
+        captured["acknowledgement"]["derived"]["availability"],
+        "not_observed"
+    );
+    assert!(
+        captured["acknowledgement"]["derived"]
+            .get("token")
+            .is_none()
+    );
+    assert_eq!(files(&store.join("operations")), original_plans);
+    let original_events = files(&store.join("events"));
+    assert_eq!(original_events.len(), 6);
+    let settled = capture_ledger_snapshot(&store, &parent, "after-settlement");
+    assert_eq!(settled["phase"], "SETTLED_PRESENT");
+    for snapshot in &interrupted {
+        let obligation = &snapshot["obligation"];
+        let key = obligation["key"].as_str().unwrap();
+        let receipt = &settled["receipts"][key];
+        assert_eq!(receipt["originalAttempt"], obligation["attemptId"]);
+        assert_eq!(receipt["sequence"], obligation["nextHead"]);
+        assert_eq!(receipt["storedSha256"], obligation["expectedSha256"]);
+        assert_eq!(receipt["storedLength"], obligation["expectedLength"]);
+        for (key, earlier) in snapshot["receipts"].as_object().unwrap() {
+            assert_eq!(
+                &settled["receipts"][key], earlier,
+                "earlier receipt changed"
+            );
+        }
+    }
+    for event in captured["events"].as_array().unwrap() {
+        assert_eq!(
+            event["appendAcknowledgement"]["appendSettlement"],
+            "confirmed"
+        );
+        let key = event["idempotencyKey"].as_str().unwrap();
+        assert_eq!(
+            settled["receipts"][key]["originalAttempt"],
+            event["appendAcknowledgement"]["attemptId"]
+        );
+    }
+    let retried = success(&invoke(
+        &home,
+        "sqlite-wal-bodyless-v1",
+        &owned("resume", &capture),
+    ));
+    assert_eq!(retried["revision"], captured["revision"]);
+    assert!(
+        retried["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["outcome"] == "existing")
+    );
+    assert_eq!(files(&store.join("operations")), original_plans);
+    assert_eq!(files(&store.join("events")), original_events);
+    std::fs::write(repo.join("actual.txt"), b"different source must refuse\n").unwrap();
+    let refused = invoke(&home, "sqlite-wal-bodyless-v1", &owned("resume", &capture));
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("exact source changed"));
+    assert_eq!(files(&store.join("events")), original_events);
+    std::fs::write(repo.join("actual.txt"), b"real source capture\n").unwrap();
+    refused_without_effect(
+        &home,
+        &store,
+        data_request(&repo, "read_changes"),
+        "projection absent",
+    );
+    success(&invoke_data(&home, data_request(&repo, "rebuild")));
+    let view = success(&invoke_data(&home, data_request(&repo, "read_changes")));
+    assert_eq!(view["head"], 4);
+    assert!(contains_string(
+        &view,
+        captured["revision"]["revisionId"].as_str().unwrap()
+    ));
+    success(&invoke(
+        &home,
+        "sqlite-wal-bodyless-v1",
+        &owned(
+            "resume",
+            &args(
+                &repo,
+                key.private_key_path(),
+                "later-real-append",
+                &"72".repeat(32),
+            ),
+        ),
+    ));
+    refused_without_effect(&home, &store, data_request(&repo, "read_changes"), "stale");
+    success(&invoke_data(&home, data_request(&repo, "rebuild")));
+    let recovered = success(&invoke_data(&home, data_request(&repo, "read_changes")));
+    assert_eq!(recovered["head"], 5);
+    std::fs::write(
+        parent.join("real-capture.json"),
+        serde_json::to_vec_pretty(&captured).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        parent.join("recovered-changes.json"),
+        serde_json::to_vec_pretty(&recovered).unwrap(),
+    )
+    .unwrap();
+}
+
+// The product child has exited before this test-only oracle runs. SQL opens
+// only a retained offline copy, never the native-owned authoritative database.

@@ -346,3 +346,29 @@ fn child_assignment_rejects_wrong_source_and_root() {
         assert!(child_assignment(&changed, &sha256_bytes_hex(&changed), &root, context).is_err());
     }
 }
+
+#[cfg(windows)]
+pub(super) fn private_root_facts(
+    path: &Path,
+) -> std::result::Result<
+    (
+        super::native::BorrowedMetadata,
+        super::native::private_acl::Descriptor,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsHandle as _;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0x0002_0080)
+        .share_mode(7)
+        .custom_flags(0x0020_0000 | 0x0200_0000)
+        .open(path)?;
+    // Detached identity and validated owner/DACL only; close the observation
+    // handle before any rename. This helper changes no permissions or guards.
+    Ok(super::native::windows_acl::borrowed_private_descriptor(
+        file.as_handle(),
+        path,
+        super::native::private_acl::Kind::Root,
+    )?)
+}

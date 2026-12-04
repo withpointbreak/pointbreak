@@ -82,9 +82,9 @@ pub(in crate::session) fn with_projection_phase<T>(
     let mut owner = NativeSqlOwner::prepare(evidence, ScopeProfile::OrdinaryRead);
     let result = owner.open_native(&permit).and_then(|()| {
         owner.with_connection(&permit, |db, native| {
-            native.gate(db, before.native_stamp())?;
+            native.progress_gate(db, &context.history, &before)?;
             let value = query(db, &before)?;
-            native.gate(db, before.native_stamp())?;
+            native.progress_gate(db, &context.history, &before)?;
             Ok(value)
         })
     });
@@ -93,10 +93,7 @@ pub(in crate::session) fn with_projection_phase<T>(
     drop(reserve);
     let finished = finished?;
     finished.evidence().validate_live()?;
-    accept_check(
-        before.native_stamp(),
-        &finished.evidence().journal_check(before.native_stamp())?,
-    )?;
+    context.history.check(finished.evidence(), &before)?;
     let value = result?;
     if context.observe_with_witnesses(finished.evidence())? != before {
         return Err(refuse("progress changed before projection response"));
@@ -143,7 +140,7 @@ pub(in crate::session) fn with_staging_projection<'a, T>(
     let mut owner = NativeSqlOwner::prepare(evidence, ScopeProfile::CreateInit);
     let result = owner.open_native(&permit).and_then(|()| {
         owner.with_connection(&permit, |db, native| {
-            native.gate(db, before.native_stamp())?;
+            native.progress_gate(db, &context.history, &before)?;
             let value = populate(db, &before)?;
             if !db.is_autocommit() {
                 return Err(refuse("staging transaction remains open"));
@@ -161,7 +158,7 @@ pub(in crate::session) fn with_staging_projection<'a, T>(
                 return Err(refuse("staging native barrier failed"));
             }
             native.evidence.sync_directories()?;
-            native.gate(db, before.native_stamp())?;
+            native.progress_gate(db, &context.history, &before)?;
             Ok(value)
         })
     });
@@ -236,13 +233,9 @@ impl StagedProjection<'_> {
         {
             return Err(refuse("publication changed before rebuild response"));
         }
-        accept_check(
-            self.fence.native_stamp(),
-            &self
-                .finished
-                .evidence()
-                .journal_check(self.fence.native_stamp())?,
-        )?;
+        context
+            .history
+            .check(self.finished.evidence(), &self.fence)?;
         Ok(publication)
     }
 }

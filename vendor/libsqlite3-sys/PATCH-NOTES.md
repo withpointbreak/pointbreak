@@ -25,10 +25,14 @@ page. The crate version and private ABI declarations retain their baseline value
 
 ## Build and context
 
-Compiler admission tracks absent CC/flag inputs and rejects compiler arguments,
-known wrappers, MSVC CL/_CL_ overrides and target-qualified flag overrides,
-external native flags, inherited Rust flags and indirect preprocessor
-configuration. The closed macro set and resulting C guards require threadsafety,
+Compiler admission permits Rust wrappers and cc-recognized C cache wrappers,
+including kache through CC_KNOWN_WRAPPER_CUSTOM. These are trusted build tools,
+not identities certified by basename. The effective cc command is validated:
+cc 1.2.65 stores trailing CC arguments separately from Tool::args(), so those
+arguments remain rejected, including ABI switches, macro overrides and response
+files. Admission still tracks absent flag inputs and rejects MSVC CL/_CL_,
+target-qualified flags, external native flags, inherited native Rust flags and
+indirect preprocessor configuration. The closed macro set and resulting C guards require threadsafety,
 authorization/WAL, API armor, compatible memory temporaries and native locking.
 Only macOS aarch64/x86_64 and Windows MSVC aarch64/x86_64 are selected. These checks
 are authored source, not evidence that the compiler accepts this configuration.

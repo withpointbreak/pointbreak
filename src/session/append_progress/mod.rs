@@ -1,22 +1,23 @@
 //! Private owned enrollment foundations; public repository routing remains disabled.
 
 mod audit;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod data;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[doc(hidden)]
 pub use data::{
     OwnedDataOperation, OwnedDataRequest, run_owned_data_request, with_owned_inspector_request,
 };
 mod live;
 mod read;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) use ledger::{
     ProjectionRequestWitnesses, with_projection_phase, with_published_projection,
     with_staging_projection,
 };
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) use read::ProgressReadFence;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) use read::ReadContext;
 #[allow(dead_code, reason = "enrolled routing is not yet admitted")]
 mod native;
@@ -26,13 +27,13 @@ mod owner;
 mod ledger;
 pub(crate) use ledger::c4::PublicationPermit;
 pub(crate) use ledger::c4::audit::JournalAdmission;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) use ledger::c4::audit::{RebuildEvent, completed_rebuild_inputs};
 
 /// Invocation-local work accounting; never transfers native ownership.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) struct DataWorkScope(#[allow(dead_code)] audit::Scope);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn enter_data_work(
     limits: AuditLimits,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -46,7 +47,7 @@ pub(in crate::session) fn enter_data_work(
 pub(in crate::session) fn data_work_checkpoint() -> crate::error::Result<()> {
     audit::check()
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn data_work_charge(
     visits: usize,
     bytes: usize,
@@ -56,7 +57,7 @@ pub(in crate::session) fn data_work_charge(
     }
     audit::bytes(bytes as u64)
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn require_quiescent_data() -> crate::error::Result<()> {
     owner::require_quiescent()?;
     if !owner::data_selected() {
@@ -73,7 +74,7 @@ mod enrollment;
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod inspector_fixture;
 #[cfg(test)]
 mod test_fixture;
@@ -83,7 +84,7 @@ pub use audit::AuditLimits;
 pub use ledger::c4::AppendExit;
 #[doc(hidden)]
 pub use ledger::c4::audit::AuditExit;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) use owner::data_selected;
 #[doc(hidden)]
 pub use owner::{OwnedAppendBootstrap, OwnedAppendOperation, run_disposable_append};
@@ -99,12 +100,12 @@ pub(super) use test_fixture::fixture_acl;
 #[cfg(test)]
 pub(crate) use test_fixture::test_root;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) mod consumer;
 
 /// Meter resource bytes only during an admitted owned data invocation. Ordinary
 /// callers retain their existing LocalContentStore implementation and behavior.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn owned_content_read(
     root: &std::path::Path,
     key: &str,
@@ -146,7 +147,7 @@ pub(in crate::session) fn owned_content_read(
 
 /// Logical SQL output is charged before allocation/decoding. Other profiles
 /// have no owned data budget and preserve their existing behavior.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn data_row_charge(row: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
     if owner::data_selected() {
         audit::row(row)
@@ -154,7 +155,7 @@ pub(in crate::session) fn data_row_charge(row: &rusqlite::Row<'_>) -> rusqlite::
         Ok(())
     }
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn data_file_bytes(
     path: &std::path::Path,
     maximum: u64,

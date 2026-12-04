@@ -1,3 +1,6 @@
+#[cfg(windows)]
+pub(in crate::session) mod ntfs;
+
 use std::collections::HashSet;
 use std::fs::File;
 use std::marker::PhantomData;
@@ -7,9 +10,13 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::error::{Result, ShoreError};
 use crate::paths::CommonDirPaths;
-use crate::session::store::authority_lock::{
-    PhysicalFileIdentity, file_identity, open_identity_path,
-};
+#[cfg(not(windows))]
+use crate::session::store::authority_lock::open_identity_path;
+use crate::session::store::authority_lock::{PhysicalFileIdentity, file_identity};
+#[cfg(windows)]
+fn open_identity_path(path: &Path, directory: bool, create: bool) -> Result<File> {
+    ntfs::open(path, directory, create, create)
+}
 
 #[allow(
     dead_code,
@@ -221,7 +228,17 @@ fn ensure_supported_filesystem(file: &File) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn ensure_supported_filesystem(file: &File) -> Result<()> {
+    if !crate::session::append_progress::consumer::selected()
+        && !crate::session::append_progress::data_selected()
+    {
+        return Err(ShoreError::Message("clone binding physical filesystem policy is not qualified on this platform outside an owned repository command".into()));
+    }
+    ntfs::require_fixed_ntfs(file)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn ensure_supported_filesystem(_file: &File) -> Result<()> {
     Err(ShoreError::Message(
         "clone binding physical filesystem policy is not qualified on this platform".to_owned(),

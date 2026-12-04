@@ -34,6 +34,47 @@ pub(super) fn sign(event: &mut ShoreEvent, signer: &impl EventSigner) {
             .unwrap(),
     ));
 }
+#[test]
+fn plan_attempt_lookup_returns_the_latest_and_first_unused_attempt() {
+    let db = Connection::open_in_memory().unwrap();
+    for (_, ddl) in super::super::schema() {
+        db.execute_batch(&ddl).unwrap();
+    }
+    let key = "operation:event";
+    let base = plan_base("operation", key).unwrap();
+    let digest = sha256_bytes_hex(b"signed event");
+    let ids: Vec<_> = std::iter::once(base.clone()).chain((1..=5).map(|ordinal|
+        sha256_json_hex(&serde_json::json!({
+            "domain": "pointbreak.change-progress-retry.v1", "firstAttempt": base, "ordinal": ordinal
+        })).unwrap()
+    )).collect();
+    for (spent, next) in ids.iter().enumerate() {
+        let result = plan_attempts(&db, &base, key, &digest, 12).unwrap();
+        assert_eq!(
+            result.latest.as_ref(),
+            spent.checked_sub(1).map(|i| &ids[i])
+        );
+        assert_eq!(&result.fresh, next);
+        db.execute(
+            "INSERT INTO attempt VALUES(?1,?2,?3,?4)",
+            params![next, key, digest, 12],
+        )
+        .unwrap();
+    }
+    // A mismatched witness on an interior probe must refuse the lookup.
+    db.execute(
+        "UPDATE attempt SET expected_length=13 WHERE attempt_id=?1",
+        [&ids[4]],
+    )
+    .unwrap();
+    assert!(
+        plan_attempts(&db, &base, key, &digest, 12)
+            .unwrap_err()
+            .to_string()
+            .contains("different signed bytes")
+    );
+}
+
 fn assigned(name: &str) -> PathBuf {
     let parent = PathBuf::from(
         std::env::var_os("POINTBREAK_C4_FIXTURE_PARENT").expect("assigned C4 fixture parent"),
@@ -592,10 +633,80 @@ fn native_corruption_and_permit_denials() {
         let other = native::physical_root(&wrong).unwrap();
         assert!(Session::new(&other, guard, REQUEST, ACTOR).is_err());
     });
+    #[cfg(windows)]
+    use crate::session::append_progress::test_fixture::private_root_facts;
+    #[cfg(windows)]
+    let event_files = |at: &Path| {
+        fs::read_dir(at.join("events"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    #[cfg(windows)]
+    let alternate_before = (
+        counts(&root),
+        fs::read(database(&root)).unwrap(),
+        event_files(&root),
+    );
+    #[cfg(windows)]
+    let intended_bytes = prepare(event("c4:moved", 1)).unwrap().bytes().to_vec();
+    #[cfg(windows)]
+    let original_events = event_files(&wrong);
     // Detected uncooperative movement is refused, not made atomic. Reuse the
     // two allocated fixture objects and preserve both under their final names.
     let moved = wrong.with_file_name("wrong-root-retained");
     assert!(!moved.exists());
+    #[cfg(windows)]
+    let absent = |at: &Path| {
+        assert_eq!(
+            fs::symlink_metadata(at).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    };
+    #[cfg(windows)]
+    let unchanged = {
+        let parent = wrong.parent().unwrap().to_path_buf();
+        assert_eq!(root.parent(), Some(parent.as_path()));
+        let primary = private_root_facts(&wrong).unwrap();
+        let alternate = private_root_facts(&root).unwrap();
+        let parent_facts = private_root_facts(&parent).unwrap();
+        let alternate_path = root.clone();
+        std::rc::Rc::new(move |at: &Path| {
+            assert_eq!(private_root_facts(at).unwrap(), primary);
+            assert_eq!(private_root_facts(&alternate_path).unwrap(), alternate);
+            assert_eq!(private_root_facts(&parent).unwrap(), parent_facts);
+        })
+    };
+    #[cfg(windows)]
+    let rename_control = |phase: &str| {
+        super::super::super::owner::require_quiescent().unwrap();
+        absent(&moved);
+        unchanged(&wrong);
+        fs::rename(&wrong, &moved).unwrap();
+        absent(&wrong);
+        unchanged(&moved);
+        fs::rename(&moved, &wrong).unwrap();
+        absent(&moved);
+        unchanged(&wrong);
+        println!(
+            "C4 root {phase}: ordinary rename/return with stable primary/alternate/parent identity and DACL"
+        );
+    };
+    #[cfg(windows)]
+    rename_control("before guard");
+    #[cfg(windows)]
+    let excluded = std::rc::Rc::new(Cell::new(false));
+    #[cfg(windows)]
+    let hook_excluded = excluded.clone();
+    #[cfg(windows)]
+    let reached = std::rc::Rc::new(Cell::new(0));
+    #[cfg(windows)]
+    let hook_reached = reached.clone();
+    #[cfg(windows)]
+    let hook_unchanged = unchanged.clone();
     let changed = std::rc::Rc::new(Cell::new(false));
     let hook_changed = changed.clone();
     let hook_wrong = wrong.clone();
@@ -604,6 +715,31 @@ fn native_corruption_and_permit_denials() {
     let result = super::super::with_hook(
         move |at| {
             if at == "after-publication" {
+                #[cfg(windows)]
+                {
+                    hook_reached.set(hook_reached.get() + 1);
+                    assert_eq!(hook_reached.get(), 1, "one existing publication hook");
+                    hook_unchanged(&hook_wrong);
+                    assert_eq!(
+                        fs::symlink_metadata(&hook_moved).unwrap_err().kind(),
+                        std::io::ErrorKind::NotFound
+                    );
+                    if let Err(error) = fs::rename(&hook_wrong, &hook_moved) {
+                        assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+                        hook_unchanged(&hook_wrong);
+                        assert_eq!(
+                            fs::symlink_metadata(&hook_moved).unwrap_err().kind(),
+                            std::io::ErrorKind::NotFound
+                        );
+                        hook_excluded.set(true);
+                        println!(
+                            "C4 first ordinary root rename excluded while held: raw={:?}",
+                            error.raw_os_error()
+                        );
+                        return Ok(());
+                    }
+                }
+                #[cfg(not(windows))]
                 fs::rename(&hook_wrong, &hook_moved).unwrap();
                 fs::rename(&hook_root, &hook_wrong).unwrap();
                 hook_changed.set(true);
@@ -612,6 +748,80 @@ fn native_corruption_and_permit_denials() {
         },
         || publish(&wrong, "c4:moved", 1, 1),
     );
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            reached.get(),
+            1,
+            "existing publication hook must be reached"
+        );
+        if excluded.get() {
+            assert!(!changed.get(), "denial must not substitute a moved root");
+            let result =
+                result.expect("prevented movement must retain original publication binding");
+            assert_eq!(result.outcome, Some(EventWriteOutcome::Created));
+            assert!(result.finalized);
+            assert_eq!(result.head, Some(1));
+            assert!(result.detail.is_none());
+            super::super::super::owner::require_quiescent().unwrap();
+            unchanged(&wrong);
+            absent(&moved);
+            assert_eq!(counts(&wrong), (1, 1, 1, "SETTLED_PRESENT".into()));
+            assert_eq!(
+                LocalJournal::new(&wrong)
+                    .read_event_bytes("c4:moved")
+                    .unwrap(),
+                Some(intended_bytes.clone())
+            );
+            let stored = event_files(&wrong);
+            assert_eq!(stored.len(), original_events.len() + 1);
+            for (name, bytes) in original_events {
+                assert_eq!(stored.get(&name), Some(&bytes));
+            }
+            oracle(&wrong, |db| {
+                assert_eq!(
+                    key_receipt(db, "c4:moved").unwrap(),
+                    Some(Receipt {
+                        sequence: 1,
+                        key: "c4:moved".into(),
+                        stored_sha256: sha256_bytes_hex(&intended_bytes),
+                        stored_length: i64::try_from(intended_bytes.len()).unwrap(),
+                        original_attempt: format!("{:064x}", 1),
+                    })
+                );
+            });
+            let durable = resume(&wrong).unwrap();
+            assert!(durable.finalized);
+            assert_eq!(durable.head, Some(1));
+            assert_eq!(durable.prefix_sha256, result.prefix_sha256);
+            // Reopen the completed publication before the positive control's
+            // deliberate namespace movement; then verify the returned store.
+            rename_control("after guard");
+            assert_eq!(counts(&wrong), (1, 1, 1, "SETTLED_PRESENT".into()));
+            assert_eq!(
+                LocalJournal::new(&wrong)
+                    .read_event_bytes("c4:moved")
+                    .unwrap(),
+                Some(intended_bytes)
+            );
+            assert_eq!(counts(&root), alternate_before.0);
+            assert_eq!(fs::read(database(&root)).unwrap(), alternate_before.1);
+            assert_eq!(event_files(&root), alternate_before.2);
+            assert!(
+                LocalJournal::new(&root)
+                    .read_event_bytes("c4:moved")
+                    .unwrap()
+                    .is_none()
+            );
+            unchanged(&wrong);
+            absent(&moved);
+            super::super::super::owner::require_quiescent().unwrap();
+            println!(
+                "C4 root movement prevented in this fixture; original publication finalized and alternate store unchanged; no actual-movement coverage claimed"
+            );
+            return;
+        }
+    }
     assert!(changed.get());
     assert!(
         result.is_err(),

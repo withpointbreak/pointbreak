@@ -336,6 +336,27 @@ fn timeline_invalid_signature_lifecycle_uses_fresh_pairs_and_same_counted_child(
 }
 
 #[test]
+fn timeline_invalid_signature_preparation_failure_preserves_primary_error() {
+    let reference = decision_continuity_matrix();
+    let fault_authority = cloned_fault_authority(&reference);
+    let barrier = tempfile::tempdir().expect("barrier root");
+    let before = snapshot(&reference);
+    let fault_before = snapshot_root(&fault_authority.repo);
+    assert!(fault_before.1.is_none(), "fault trust must not be staged");
+    let error = run(
+        &reference,
+        &fault_authority,
+        barrier.path(),
+        DerivedTimelineInvalidSignatureDiagnosticFaultV1::BeforeFaultPreparation,
+    )
+    .expect_err("preparation fault must stop the diagnostic");
+    assert_eq!(error, "injected pre-fault-preparation failure");
+    assert_eq!(snapshot(&reference), before);
+    assert_eq!(snapshot_root(&fault_authority.repo), fault_before);
+    assert_barrier_empty(barrier.path());
+}
+
+#[test]
 fn timeline_invalid_signature_post_mutation_failure_restores_source() {
     let reference = decision_continuity_matrix();
     let fault_authority = cloned_fault_authority(&reference);

@@ -85,6 +85,57 @@ thread_local! {
 #[doc(hidden)]
 pub struct OwnedDataCommand {
     _permit: OwnedProcessPermit,
+    #[cfg(windows)]
+    pub(super) history: std::cell::RefCell<ChildHistory<super::read::ProgressHistory>>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(super) struct ChildHistory<T> {
+    published: T,
+    pending: Option<(std::sync::Arc<AtomicBool>, std::time::Instant, T)>,
+}
+#[cfg(any(windows, test))]
+impl<T> ChildHistory<T> {
+    pub(super) fn stage(
+        &mut self,
+        operation: std::sync::Arc<AtomicBool>,
+        deadline: std::time::Instant,
+        proof: T,
+    ) {
+        self.pending = Some((operation, deadline, proof));
+    }
+
+    fn finish(&mut self, operation: &std::sync::Arc<AtomicBool>, succeeded: bool) -> bool {
+        let Some((job, deadline, proof)) = self.pending.take() else {
+            return succeeded;
+        };
+        if !succeeded
+            || !std::sync::Arc::ptr_eq(&job, operation)
+            || job.load(Ordering::Acquire)
+            || std::time::Instant::now() >= deadline
+        {
+            return false;
+        }
+        self.published = proof;
+        true
+    }
+}
+#[cfg(windows)]
+impl OwnedDataCommand {
+    pub(super) fn published_history(&self) -> super::read::ProgressHistory {
+        self.history.borrow().published.for_request()
+    }
+
+    /// Called while the data loop holds the cancellation slot for this job.
+    #[doc(hidden)]
+    pub fn finish_inspector_operation(
+        &self,
+        operation: &std::sync::Arc<AtomicBool>,
+        succeeded: bool,
+    ) -> bool {
+        self.history.borrow_mut().finish(operation, succeeded)
+    }
 }
 impl Drop for OwnedDataCommand {
     fn drop(&mut self) {
@@ -107,12 +158,35 @@ pub unsafe fn enter_owned_data_command(
     // SAFETY: inherited from this function's binary-only lifetime contract.
     let permit = unsafe { OwnedProcessPermit::enter(terminate) }?;
     DATA_COMMAND.with(|active| active.set(true));
-    Ok(OwnedDataCommand { _permit: permit })
+    Ok(OwnedDataCommand {
+        _permit: permit,
+        #[cfg(windows)]
+        history: Default::default(),
+    })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn data_selected() -> bool {
     DATA_COMMAND.with(Cell::get)
+}
+
+/// A serial read phase of the already-owned Change command. No new process
+/// authority is minted, and no native or clone owner may overlap this phase.
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn with_change_data_phase<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+    require_quiescent()?;
+    if !super::consumer::selected() || data_selected() {
+        return Err(ShoreError::Message("invalid Change data phase".into()));
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DATA_COMMAND.with(|active| active.set(false));
+        }
+    }
+    DATA_COMMAND.with(|active| active.set(true));
+    let _reset = Reset;
+    run()
 }
 
 /// Private raw-root foundation input. Constructing it grants no native authority.
@@ -482,4 +556,49 @@ pub unsafe fn run_disposable_audit(
         ));
     }
     result
+}
+
+#[cfg(test)]
+mod history_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn only_successful_live_publication_can_install_history_in_its_child() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let job = Arc::new(AtomicBool::new(false));
+        let mut child = ChildHistory::<Option<u64>>::default();
+        // Failure before staging (including native finish) leaves an empty slot.
+        assert!(!child.finish(&job, false));
+        assert_eq!(child.published, None);
+        for (other, cancelled, expired, succeeded) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, true),
+        ] {
+            job.store(cancelled, Ordering::Release);
+            child.stage(
+                job.clone(),
+                if expired { Instant::now() } else { deadline },
+                Some(10),
+            );
+            let final_job = if other {
+                Arc::new(AtomicBool::new(false))
+            } else {
+                job.clone()
+            };
+            assert!(!child.finish(&final_job, succeeded));
+            assert!(child.pending.is_none());
+            assert_eq!(child.published, None);
+        }
+        job.store(false, Ordering::Release);
+        child.stage(job.clone(), deadline, Some(11));
+        assert!(child.finish(&job, true));
+        assert_eq!(child.published, Some(11));
+        let replacement = ChildHistory::<Option<u64>>::default();
+        assert!(replacement.published.is_none());
+    }
 }

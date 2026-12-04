@@ -16,7 +16,7 @@ pub(crate) mod changes;
 pub(crate) mod checkpoint;
 pub(crate) mod cursor;
 pub(crate) mod detail_reads;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) mod enrolled;
 pub(crate) mod fact_reads;
 mod fs_retry;
@@ -801,17 +801,17 @@ mod tests {
 #[cfg(test)]
 mod product_contract_tests;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) mod enrolled_inspector;
 
 /// Charge only the admitted enrolled reader; ordinary platform readers retain
 /// their existing behavior and cannot select an enrolled native route.
 fn owned_row_charge(row: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         crate::session::append_progress::data_row_charge(row)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = row;
         Ok(())

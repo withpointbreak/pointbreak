@@ -7,7 +7,7 @@ description = "Durable terminal code review for changes humans and coding agents
 rust-version = "1.95"
 license = "Apache-2.0"
 authors = ["Kevin Swiber <kevin@swiber.dev>"]
-homepage = "https://github.com/withpointbreak/pointbreak"
+homepage = "https://withpointbreak.com"
 repository = "https://github.com/withpointbreak/pointbreak"
 documentation = "https://docs.rs/pointbreak"
 readme = "README.md"
@@ -138,6 +138,9 @@ debug = "line-tables-only"
 # Keep the direct and rusqlite native dependency on one pinned provider.
 [patch.crates-io]
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 libsqlite3-sys = { version = "=0.38.1", features = ["bundled", "pointbreak-private-abi"] }

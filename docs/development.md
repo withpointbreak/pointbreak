@@ -31,10 +31,16 @@ It does not change the platform restrictions on individual entries.
 
 The internal vendored SQLite dependency and its macOS/Windows private ABI remain
 in the default dependency closure; disabling the command feature does not restore
-unmodified upstream SQLite. That native build deliberately rejects compiler
-wrappers, non-empty `RUSTC_WRAPPER`, externally supplied C/preprocessor flags,
-and `SQLITE_*` environment overrides (including unrelated names such as
-`SQLITE_HISTORY`). Use a clean build environment for this experimental branch.
+unmodified upstream SQLite. Rust and C compiler caches are supported as trusted
+build tools. For kache, use Cargo's `rustc-wrapper = "kache"` with `HOST_CC="kache cc"`,
+`HOST_CXX="kache c++"` and `CC_KNOWN_WRAPPER_CUSTOM="kache"`. The native guard validates
+cc's resolved command, including arguments that cc stores separately for wrappers;
+it does not certify executable identity from a basename. Extra compiler arguments,
+external C/preprocessor flags and `SQLITE_*` environment overrides (including
+`SQLITE_HISTORY`) remain rejected when the build script runs. Feature, bundled-source, target, required-macro
+and C ABI checks are unchanged. `just sqlite-build-admission-test` exercises the
+actual build-script boundary with kache and rejected inputs, using this worktree's
+own target directory and retaining its logs.
 See `vendor/libsqlite3-sys/PATCH-NOTES.md` for the remaining native obligations.
 
 | Change surface | Minimum local gate | Add when applicable | Expected outcome |
@@ -287,15 +293,53 @@ assigned and retained by the operator through `POINTBREAK_NATIVE_ENTRY_ROOT` and
 suite nor `just test-full` runs the ignored roundtrip; passing either suite does not establish
 native enrollment qualification.
 
-### Private Change-create consumer development
+### Private Change creation and capture
 
-The macOS-only `__owned-change-v1 <enrollment-request-hex> <mode> change create ...`
+On macOS and Windows, the `__owned-change-v1 <enrollment-request-hex> <mode> change create ...`
 entry selects a disposable whole-command owner before the real CLI parser and signing
-handler. Modes are `enroll-empty`, `resume`, and the diagnostic
-`resume-cut-after-presence` (exit79 after the durable presence proof and SQL-owner finish,
-before settlement). Only an explicitly assigned disposable clone-local repository is
-admitted by this development workflow. The same request and Change operation ID must
-survive retry. Public enrollment and other Change mutations remain closed.
+handler. Use `enroll-empty` to enroll and `resume` to retry. Two diagnostic modes exit 79
+after the SQLite owner finishes. `resume-cut-after-intent` stops after the next new durable
+intent, before its event file is published. `resume-cut-after-presence` stops after proof
+of publication, before settlement. Both use an explicitly assigned disposable clone-local
+repository. Retry with the same request and operation ID. Once the ledger proves absence,
+the same signed event gets a fresh physical attempt. A receipt or proof of presence retains
+the publishing attempt ID.
+
+After initial capture, explicitly rebuild the enrolled projection and request
+`{"review_cursor":{"changeId":"…","revisionId":"…"}}` through `__owned-data-v1`.
+Pass the returned `reviewCursor.token` to the private `change capture` handler with
+`--cursor <token> --advance replace`, a fresh operation ID and the signing key.
+This replaces one exact current Revision in the same Change with a newly proposed Revision.
+A retry requires the original source, options, operation ID and signer. The frozen plan
+binds its three signed events to the progress position at admission. An intervening
+writer prevents an incomplete replacement from continuing. If membership was recorded before
+the interruption, the successor and each predecessor with a missing supersession remain current.
+Rebuild to inspect those Revisions and the relations that were recorded. A finished replacement can
+be retried after later writes have settled. Rebuild explicitly to read the new current
+Revision. Existing observations remain addressable on their original Revision.
+
+On macOS and Windows, use the same exact current cursor with `--advance parallel` to add a new current
+Revision to the Change. The signed plan contains a proposal and a membership assertion.
+An interrupted retry must use the original intent and source. After explicit recovery,
+Inspector offers each current Revision with its own captured artifact and review evidence.
+
+On macOS and Windows, consolidate current Revisions with `--advance replace`. The cursor selects the
+first predecessor. Name each additional predecessor with `--predecessor <revision-id>` and
+its matching `--predecessor-artifact-hash <hash>`. The signed plan binds the exact predecessor
+set and records one supersession per distinct predecessor in canonical order. Retry with
+the same cursor, operation and captured content. After recovery, only the named predecessors
+have been superseded. Their review evidence stays on the original exact Revisions.
+
+On macOS and Windows, the same private entry in `resume` mode admits `observation add` with
+a captured `--review-cursor`, `--track`, `--title` and explicit `--sign-key`.
+This slice supports Revision-level observations with inline or absent bodies.
+The first write verifies the cursor and reads the selected proposal by its exact key.
+Retry with the original cursor, signing key and inputs. The retained signed event and
+admission let an interrupted append settle even while ordinary reads are stale.
+The completed duplicate reports the existing observation. Explicit recovery makes
+the observation visible on its original Revision in Inspector. On NTFS the writer retains
+the operations directory and flushes the signed plan, its directory and the enrolled store
+before settlement. A competing handle that denies the required write access refuses retry.
 
 The private stderr `private-change-ack:` diagnostic reports the actual authority outcome,
 append settlement and derived availability. The public Change operation receipt is unchanged.
@@ -307,3 +351,45 @@ empty retained parent in `POINTBREAK_CONSUMER_FIXTURE`, exact source/caller revi
 approved macOS diagnostic readiness. Its two profile cases exercise real parsing/signing,
 original-plan retry, interruption/settlement, absent projection, off mode and strict refusal.
 These controls do not replace default/full-suite, Windows, Inspector or final qualification.
+
+The private `resume-step-events` mode uses the same whole-process owner and real
+create or capture handler. After each record releases its complete event admission,
+it emits `private-change-step:` on stderr and waits at most 30 seconds for one newline
+on stdin. The actual batch remains alive; an error marks the command stopped before its
+step. This explicit diagnostic never grants ownership to an embedding host.
+`tests/support/c5_owned_batch.rs` specifies separately owned same-clone A1/B1/A2/A3
+publication, original-plan retry, and gap refusal with error-path cleanup. Its interleaving
+case requires `longitudinal-counting`; counter context labels are test fixtures, not
+qualification execution identities. Run these ignored native controls only after exact
+source/caller review and separately admitted dependency, target and capacity readiness.
+
+### Experimental repository-backed capture on Windows
+
+The private Windows Change entry supports initial capture, single-predecessor replacement, intentional parallel capture and multi-predecessor consolidation
+on a disposable, clone-local Git repository on fixed local NTFS. Pass the worktree root as the repository. Provision
+the empty store at the resolved Git common
+directory's `pointbreak` child with the enrolled store's protected owner DACL. The
+command uses the existing owned-process, authority-lock, enrollment and append path.
+The experimental Inspector data process uses the existing clone lock to read the same
+physical repository. On a newly captured store, an ordinary current read returns a
+retryable projection error. The operator can use Inspector’s recovery action to build
+and publish the projection. The Windows current-read test checks the captured Revision
+and artifact through the rendered Current Revision control after reload. The focused replacement
+test stops after B's first presence proof, retries the original plan, then opens both exact
+Revision views. It checks that B is the sole current Revision and A retains its signed observation.
+The parallel case opens both rendered current choices and checks that only A shows the original observation.
+The consolidation case interrupts C between supersessions. Inspector must offer only C as current,
+and A and B must each show the observation signed for that exact predecessor.
+
+* Acquire the stable lock in the physical Git common directory. Retain the ancestry,
+  common directory, lock, worktree and store handles. Validate volume and file IDs,
+  object kinds and the absence of reparse points. Re-resolve repository controls under
+  that admission before each signed event. Contention refuses before publication.
+* Flush the exact signed plan and captured object through writable handles. Flush each
+  parent directory back to the admitted store and the store entry's Git common
+  directory. Recheck the names against the retained handle identities. A failed flush
+  or a changed object stops publication and preserves the original retry inputs.
+* The focused test interrupts after durable presence, starts a fresh process, and checks
+  the same signed bytes and original attempt through completion and duplicate retry.
+  The durability boundary is process termination with NTFS and the operating system
+  still running. Run the test in the non-elevated repository owner's console.

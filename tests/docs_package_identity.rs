@@ -441,7 +441,7 @@ fn readme_has_release_badges_for_pointbreak() {
 fn cargo_metadata_points_to_pointbreak_repository() {
     let manifest = std::fs::read_to_string("Cargo.toml").expect("read Cargo manifest");
 
-    assert!(manifest.contains(r#"homepage = "https://github.com/withpointbreak/pointbreak""#));
+    assert!(manifest.contains(r#"homepage = "https://withpointbreak.com""#));
     assert!(manifest.contains(r#"repository = "https://github.com/withpointbreak/pointbreak""#));
 }
 

@@ -165,7 +165,7 @@ impl SqliteLocator {
         read_locator_checkpoint(&connection)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn validate_enrolled_rows_on(
         connection: &Connection,
         entries: &[super::cursor::BootstrapPopulationEntry],
@@ -196,7 +196,7 @@ impl SqliteLocator {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(super) fn initialize_on(connection: &Connection) -> Result<(), SqliteLocatorError> {
         let cursor = validate_cursor_metadata(connection)?;
         initialize_locator_schema(connection, &cursor)?;
@@ -204,7 +204,7 @@ impl SqliteLocator {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn validate_enrolled_checkpoint_on(
         connection: &Connection,
     ) -> Result<(), SqliteLocatorError> {
@@ -387,7 +387,7 @@ impl SqliteLocator {
 
     /// Selection only: no stock open and no filesystem hydration. Caller owns
     /// the snapshot and must finish it before using these owned rows.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn selected_rows_on(
         connection: &Connection,
         event_ids: &[String],

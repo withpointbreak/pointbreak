@@ -1,7 +1,7 @@
 //! Private owned enrollment and append ledger; public routing remains disabled.
 
 pub(super) mod c4;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod projection;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_void};
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use libsqlite3_sys as ffi;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) use projection::{
     ProjectionRequestWitnesses, with_projection_phase, with_published_projection,
     with_staging_projection,
@@ -1160,7 +1160,7 @@ fn decode_stamp(encoded: &str) -> Result<JournalChangeStamp> {
     supported_stamp(&value)?;
     Ok(value)
 }
-fn accept_check(anchor: &JournalChangeStamp, check: &JournalChangeCheck) -> Result<()> {
+pub(super) fn accept_check(anchor: &JournalChangeStamp, check: &JournalChangeCheck) -> Result<()> {
     supported_stamp(anchor)?;
     supported_stamp(&check.after)?;
     let (
@@ -1175,7 +1175,14 @@ fn accept_check(anchor: &JournalChangeStamp, check: &JournalChangeCheck) -> Resu
         return Err(refuse("observation absent"));
     };
     if check.verdict != JournalChangeVerdict::Stable || a != b {
-        return Err(refuse("native continuation not stable"));
+        return Err(refuse(&format!(
+            "native continuation not stable (verdict={:?}, source_identity_matches={}, mechanism={}, native_bytes_examined={}, native_records_examined={})",
+            check.verdict,
+            a == b,
+            check.mechanism,
+            check.native_bytes_examined,
+            check.native_records_examined
+        )));
     }
     Ok(())
 }
@@ -2215,6 +2222,19 @@ impl OwnerContext<'_> {
     fn gate(&self, db: &Connection, anchor: &JournalChangeStamp) -> Result<()> {
         self.evidence.validate_live()?;
         accept_check(anchor, &self.evidence.journal_check(anchor)?)?;
+        self.visit_roles(db)
+    }
+    fn progress_gate(
+        &self,
+        db: &Connection,
+        history: &super::read::ProgressHistory,
+        fence: &super::read::ProgressReadFence,
+    ) -> Result<()> {
+        self.evidence.validate_live()?;
+        history.check(&self.evidence, fence)?;
+        self.visit_roles(db)
+    }
+    fn visit_roles(&self, db: &Connection) -> Result<()> {
         // SAFETY: the lexical non-owning wrapper cannot outlive NativeSqlOwner.
         let rc = unsafe {
             if self.profile.readonly() {

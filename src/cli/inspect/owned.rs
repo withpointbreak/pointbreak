@@ -15,7 +15,7 @@ const REQUEST_LIMIT: usize = 64 * 1024;
 const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
 const QUEUED: usize = 8;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct EnrollmentSelection {
@@ -24,11 +24,11 @@ pub(super) struct EnrollmentSelection {
     #[serde(default)]
     limits: pointbreak::session::AuditLimits,
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EnrollmentSelection {}
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PrivateBootstrap {
@@ -40,7 +40,7 @@ struct PrivateBootstrap {
     #[serde(default)]
     api_only: bool,
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) fn shell_main(arguments: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         if !arguments.is_empty() {
@@ -75,7 +75,7 @@ pub(crate) fn shell_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn shell_main(_: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     eprintln!("owned_process_required; enrolled Inspector is unavailable on this platform");
     std::process::ExitCode::from(2)
@@ -482,7 +482,14 @@ impl Supervisor {
                 drop(state);
                 return self.status();
             }
-            if matches!(state.outcome, "idle" | "completed") && state.active.is_none() {
+            // A status observation may have started since Edge rendered Retry.
+            // Queue the explicit control behind healthy enrolled reads in the
+            // same serial worker. Unknown or retired epochs still cannot admit it.
+            if (matches!(state.outcome, "idle" | "completed") && state.active.is_none())
+                || (self.selection.is_some()
+                    && state.outcome == "running"
+                    && state.active.is_some())
+            {
                 state.next_operation += 1;
                 let operation = state.next_operation;
                 let (reply, _receive) = mpsc::sync_channel(1);
@@ -599,6 +606,9 @@ impl Supervisor {
             });
         // Cached data status is an observation, never fresh authority.
         doc["servingCurrent"] = false.into();
+        if doc["availability"] == "current" {
+            doc["availability"] = "unavailable".into();
+        }
         doc["child"] = serde_json::json!({"epoch":state.epoch,"operation":state.active,"requestId":state.active_request,"lastCompletedRequestId":state.last_request,"lastCompletedKind":state.last_kind,"lastCompletedOutcome":state.last_outcome,
             "observationOnly":true,"observationPending":state.status_pending,
             "observedAtUnixMilliseconds":state.observed_at.and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_millis() as u64),
@@ -689,7 +699,7 @@ fn fail(state: &Mutex<Detached>, epoch: u64, detail: String) {
 }
 
 pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::ExitCode {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn terminal(_: pointbreak::session::OwnedProcessFailure) -> ! {
         // SAFETY: this private entry owns the entire process before CLI setup.
         unsafe { libc::_exit(90) }
@@ -715,20 +725,20 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                 "enrolled Inspector requires the experimental-enrolled-progress feature".into(),
             );
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         if selection.is_some() {
             return Err("enrolled Inspector unavailable on this platform".into());
         }
         // SAFETY: main dispatches here before tracing, services or threads. The
         // token remains on this sole data thread until process exit.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let owner = unsafe { pointbreak::session::enter_owned_data_command(terminal) }?;
         let state = if selection.is_none() {
             Some(Arc::new(InspectState::new(repo.clone())?))
         } else {
             None
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let signer = super::page_token::PageTokenSigner::generate()?;
         let cancellation = Arc::new(Mutex::new(None::<(u64, Arc<AtomicBool>)>));
         let control_cancellation = cancellation.clone();
@@ -800,7 +810,7 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
             let response = if cancelled.load(Ordering::Acquire) {
                 unavailable("operation cancelled before dispatch")
             } else {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 {
                     if let Some(selection) = &selection {
                         super::server::counted_data_response(&request, |method, path, query| {
@@ -826,7 +836,7 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                         response
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", windows)))]
                 {
                     let response = super::server::data_response(
                         state.as_ref().expect("legacy state"),
@@ -835,6 +845,25 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                     observed = status();
                     response
                 }
+            };
+            // Serialize completion with cancellation on the same slot and epoch.
+            // If the frame cannot be sent, the entire child and its proof retire.
+            let mut active = lock(&cancellation);
+            #[cfg(windows)]
+            let response = if selection.is_some() && response.status.starts_with('2') {
+                let live = active
+                    .as_ref()
+                    .is_some_and(|(id, token)| *id == operation && Arc::ptr_eq(token, &cancelled))
+                    && !cancelled.load(Ordering::Acquire);
+                if owner.finish_inspector_operation(&cancelled, live) {
+                    response
+                } else {
+                    observed = enrolled_status("unavailable", None);
+                    unavailable("operation retired before completion")
+                }
+            } else {
+                owner.finish_inspector_operation(&cancelled, false);
+                response
             };
             write_frame(
                 &Reply {
@@ -847,7 +876,6 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                 &mut output,
                 RESPONSE_LIMIT,
             )?;
-            let mut active = lock(&cancellation);
             if active.as_ref().is_some_and(|(id, _)| *id == operation) {
                 *active = None;
             }
@@ -873,7 +901,7 @@ fn enrolled_status(availability: &str, generation: Option<&str>) -> serde_json::
     }
     doc
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(
     clippy::too_many_arguments,
     reason = "private owner, selection and HTTP request are separate inputs"
@@ -930,10 +958,13 @@ fn enrolled_response(
                 Response::json_ok(value.to_string()),
                 enrolled_status("unavailable", None),
             ),
-            Err(error) => (
-                unavailable(&error.to_string()),
-                enrolled_status("unavailable", None),
-            ),
+            Err(error) => {
+                eprintln!("owned Inspector rebuild failed: {error}");
+                (
+                    unavailable(&error.to_string()),
+                    enrolled_status("unavailable", None),
+                )
+            }
         };
     }
     if method != "GET" {
@@ -1095,5 +1126,11 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(value["servingCurrent"], false);
         assert_eq!(value["child"]["epoch"], 0);
+        lock(&supervisor.state).cached =
+            Some(serde_json::json!({"availability":"current","servingCurrent":true}));
+        let cached = supervisor.status();
+        let value: serde_json::Value = serde_json::from_slice(&cached.body).unwrap();
+        assert_eq!(value["servingCurrent"], false);
+        assert_eq!(value["availability"], "unavailable");
     }
 }

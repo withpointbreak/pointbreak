@@ -5,6 +5,21 @@ $ProgressPreference='SilentlyContinue'
 function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Require($Condition,[string]$Message) { if(-not $Condition) { throw $Message } }
 function ReadJson([string]$Path) { Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
+function CaseScope($Cases,[string]$HostName) {
+    Require (@('macos','windows') -ccontains $HostName) 'case host'
+    Require ($Cases.Count -eq 56 -and @($Cases.name|Sort-Object -Unique).Count -eq 56 -and @($Cases.id|Sort-Object -Unique).Count -eq 56) 'case inventory'
+    foreach($case in $Cases) {
+        Require ($case.classification -is [string] -and @('qualification','diagnostic') -ccontains $case.classification) 'case classification'
+        Require (($case.classification -ceq 'diagnostic') -eq ($case.id -ceq 'S18-DIAGNOSTIC')) 'diagnostic classification'
+    }
+    $expected=@($Cases|Where-Object {$_.$HostName -gt 0 -or $_.pure -or $_.child_entry})
+    $selected=@($expected|Where-Object {-not $_.child_entry -and $_.classification -ceq 'qualification'}|Sort-Object @{Expression={-not $_.pure}})
+    $count=52;$roots=174
+    if($HostName -ceq 'macos') { $count=53;$roots=175 }
+    Require ($selected.Count -eq $count -and ($selected|Measure-Object -Property $HostName -Sum).Sum -eq $roots) 'finite gate scope'
+    $discovery=@($expected|ForEach-Object {@{name=$_.name;ignored=($_.($HostName+'_gate') -or $_.child_entry -or $_.classification -ceq 'diagnostic')}})
+    return @{selected=$selected;discovery=$discovery}
+}
 function Context {
     $id=[Security.Principal.WindowsIdentity]::GetCurrent($false)
     Require ($null -eq [Security.Principal.WindowsIdentity]::GetCurrent($true)) 'impersonating token'
@@ -14,11 +29,10 @@ function Context {
 Context
 $cfg=ReadJson $Config
 Require ($cfg.schema -ceq 'append-progress-gate-v1' -and $cfg.host -ceq 'windows') 'gate schema/host'
-$cases=@(ReadJson ($cfg.source+'\scripts\append-progress-cases.json'))
-Require ($cases.Count -eq 55 -and @($cases.name|Sort-Object -Unique).Count -eq 55) 'case inventory'
-$expected=@($cases|Where-Object {$_.windows -gt 0 -or $_.pure -or $_.child_entry})
-$selected=@($expected|Where-Object {-not $_.child_entry}|Sort-Object @{Expression={-not $_.pure}})
-Require ($selected.Count -eq 52 -and ($selected|Measure-Object -Property windows -Sum).Sum -eq 174) 'finite gate scope'
+# Direct assignment preserves the top-level JSON array in Windows PowerShell 5.1.
+$cases=ReadJson ($cfg.source+'\scripts\append-progress-cases.json')
+$scope=CaseScope $cases 'windows'
+$selected=$scope.selected
 $manifest=ReadJson $cfg.fixture_manifest
 Require ($manifest.schema -ceq 'append-progress-fixtures-v1' -and $manifest.host -ceq 'windows' -and $manifest.run -cmatch '^append-gate-[a-z0-9-]+$') 'fixture schema/host/run'
 Require ($manifest.parent -cmatch '^C:\\append-gate-[a-z0-9-]+$') 'fresh parent namespace'
@@ -71,7 +85,7 @@ $r=InvokeCase 'discovery' (@('list')+$common+@('--message-format','json','--run-
 Require ($null -ne $r.code -and $r.code -eq 0) 'discovery failed; preserve'
 $listing=ReadJson ($r.folder+'\stdout')
 $actual=@($listing.'rust-suites'.PSObject.Properties|ForEach-Object {$_.Value.testcases.PSObject.Properties}|Where-Object {$_.Value.'filter-match'.status -eq 'matches'}|ForEach-Object {$_.Name+'|'+$_.Value.ignored})
-$wanted=@($expected|ForEach-Object {$_.name+'|'+($_.windows_gate -or $_.child_entry)})
+$wanted=@($scope.discovery|ForEach-Object {$_.name+'|'+$_.ignored})
 Require ($actual.Count -eq $wanted.Count -and @(Compare-Object $wanted $actual -CaseSensitive).Count -eq 0) 'compiled case/ignore inventory mismatch'
 $runIds=@();$passed=@()
 foreach($case in $selected) {

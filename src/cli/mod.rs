@@ -164,7 +164,7 @@ pub(crate) fn run_main() -> ExitCode {
     with_process_io(|stdout, stderr| run_with_io(std::env::args_os(), stdout, stderr))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) fn run_owned_change(arguments: Vec<OsString>) -> ExitCode {
     with_process_io(|stdout, stderr| {
         let raw_args: Vec<_> = std::iter::once(OsString::from("pointbreak"))
@@ -202,7 +202,7 @@ pub(crate) fn run_owned_change(arguments: Vec<OsString>) -> ExitCode {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn dispatch_owned_change(
     cli: Cli,
     stdout: &mut dyn Write,
@@ -212,8 +212,12 @@ fn dispatch_owned_change(
     // preflight or a derived coordinator. Counting uses the existing observer.
     pointbreak::git::validate_backend_selector()?;
     match cli.command {
-        Command::Change(args) => change::run_owned_create(args, stdout, stderr),
-        _ => Err("private owner admits only change create".into()),
+        Command::Change(args) => change::run_owned_mutation(args, stdout, stderr),
+        #[cfg(any(target_os = "macos", windows))]
+        Command::Observation(args) => observation::run_owned(*args, stdout, stderr),
+        _ => {
+            Err("private owner admits only change create, change capture or observation add".into())
+        }
     }
 }
 

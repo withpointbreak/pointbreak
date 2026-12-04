@@ -120,6 +120,9 @@ impl Budget {
     }
     fn charge(&self, visits: u64, bytes: u64) -> Result<()> {
         self.check()?;
+        self.account(visits, bytes)
+    }
+    fn account(&self, visits: u64, bytes: u64) -> Result<()> {
         let old = self.totals.get();
         let next = Totals {
             visits: old
@@ -147,6 +150,35 @@ impl Budget {
                 .set(self.retirement_bytes.get().saturating_sub(bytes));
         }
         Ok(())
+    }
+}
+#[cfg(windows)]
+pub(super) struct JournalWork;
+#[cfg(windows)]
+impl crate::session::store::backend::ntfs_journal::fixed_target::JournalBudget for JournalWork {
+    fn remaining(&self) -> Result<(u64, u64)> {
+        with_budget(|slot| {
+            let b = slot.ok_or_else(|| refused("historical check requires invocation budget"))?;
+            b.check()?;
+            let spent = b.totals.get();
+            Ok((
+                b.limits
+                    .bytes
+                    .saturating_sub(spent.bytes)
+                    .saturating_sub(b.retirement_bytes.get()),
+                b.limits.visits.saturating_sub(spent.visits),
+            ))
+        })
+    }
+    fn checkpoint(&self) -> Result<()> {
+        check()
+    }
+    fn account(&self, bytes: u64, records: u64) -> Result<()> {
+        with_budget(|slot| {
+            let b = slot.ok_or_else(|| refused("historical check requires invocation budget"))?;
+            b.account(records, bytes)?;
+            b.check()
+        })
     }
 }
 pub(super) fn check() -> Result<()> {

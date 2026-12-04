@@ -677,7 +677,7 @@ impl SqliteCursorLedger {
         Self::publication_snapshot_on(&connection, metadata)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn enrolled_publication_snapshot_on(
         connection: &Connection,
         identity: &CursorLedgerIdentity,
@@ -1602,7 +1602,7 @@ fn decode_prefixed_digest(value: &str, label: &'static str) -> Result<[u8; 32], 
 
 /// Populate a fresh owned staging target in the progress receipt order. The
 /// caller owns and explicitly finishes the only connection; this opens no file.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn initialize_enrolled_cursor_on(
     connection: &Connection,
     identity: &CursorLedgerIdentity,

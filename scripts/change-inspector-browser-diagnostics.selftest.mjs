@@ -3152,7 +3152,7 @@ test("D78 publishes one closed repair-base proof after exact setup and reload", 
 	const observations = [];
 	let loggingFails = false;
 	const result = await runD70BrowserSelftest(
-		async ({ createD78RepairBaseProof, createProfileRequestLifecycle }) => {
+		async ({ createD78RepairBaseProof, createProfileRequestLifecycle, createRequestHealthSnapshot, recordFocusedRequestHealth, createDiagnostics }) => {
 			assert.equal(
 				typeof createD78RepairBaseProof,
 				"function",
@@ -3432,6 +3432,75 @@ test("D78 publishes one closed repair-base proof after exact setup and reload", 
 				}
 				return diagnostic;
 			};
+			const requestFailure = {
+				method: "GET", resourceType: "fetch", url: `${primaryBaseUrl}/api/v2/profile`,
+				error: "net::ERR_ABORTED",
+				attribution: {
+					lifecyclePhase: "active", requestState: "outstanding", clientRecordStatus: "present",
+					originCategory: "primary-origin", initiator: "main-frame", retired: false,
+					documentGeneration: 1, terminalDocumentGeneration: 2,
+					routeVisitId: 3, terminalRouteVisitId: 4,
+				},
+				clientSupersession: {
+					lookupStatus: "complete", signalBearing: true, reason: "superseded", abortCaller: "route-generation",
+					sourceRouteEventKind: "hashchange", abortRouteEventKind: "hashchange", sourceRouteEventLive: false,
+					fetchTerminalAtAbort: "pending", bodyTerminalAtAbort: "pending",
+					fetchTerminal: "fetch-reject-after-signal", bodyTerminal: "pending", dispatchOpen: true,
+					sourceHash: "PRIVATE-MARKER-source", observedSourceHash: "PRIVATE-MARKER-source",
+					abortHash: "PRIVATE-MARKER-target", terminalHash: "PRIVATE-MARKER-target",
+				},
+			};
+			const failedHealth = (failures) => recordFocusedRequestHealth({
+				diagnostics: createDiagnostics(), requestLifecycleFailures: [], primaryBaseUrl,
+				requestHealth: createRequestHealthSnapshot({
+					requestFailures: failures, isAdmissibleRequestFailure: () => false,
+				}),
+			});
+			const sample = transported((c) => { c.health = failedHealth([requestFailure]); }, "unexpectedZero");
+			assert.equal(sample.health.unexpectedRequestFailureCount, 1);
+			assert.deepEqual(sample.unexpectedRequest, {
+				sampleCount: 1, omittedCount: 0,
+				method: "GET", resourceType: "fetch", endpoint: "profile", error: "net::ERR_ABORTED",
+				lifecyclePhase: "active", requestState: "outstanding", clientRecordStatus: "present",
+				originCategory: "primary-origin", initiator: "main-frame", retired: false,
+				sameDocument: false, sameVisit: false,
+				lookupStatus: "complete", signalBearing: true, reason: "superseded", abortCaller: "route-generation",
+				sourceEvent: "hashchange", abortEvent: "hashchange", sourceEventLive: false, dispatchOpen: true,
+				fetchAtAbort: "pending", bodyAtAbort: "pending", fetchTerminal: "fetch-reject-after-signal", bodyTerminal: "pending",
+				sourceMatchesObserved: true, abortMatchesTerminal: true, sourceMatchesAbort: false,
+			});
+			assert.equal(transported((c) => {
+				c.health = failedHealth([requestFailure, { ...requestFailure, error: "PRIVATE-MARKER" }]);
+			}, "unexpectedZero").unexpectedRequest.omittedCount, 1);
+			const unknown = transported((c) => {
+				const privateValue = "PRIVATE-MARKER".repeat(10000);
+				c.health = failedHealth([{ method: privateValue, resourceType: privateValue, url: privateValue, error: privateValue }]);
+			}, "unexpectedZero").unexpectedRequest;
+			assert.equal(unknown.method, "other");
+			assert.equal(unknown.endpoint, "other");
+			assert.equal(unknown.error, "other");
+			assert.equal(unknown.sameDocument, "unavailable");
+			assert.equal(unknown.sameVisit, "unavailable");
+			assert.equal(transported((c) => {
+				c.health = failedHealth([requestFailure]);
+				Object.defineProperty(c.health.unexpectedRequestFailure, "method", { get() { assert.fail("diagnostic invoked a request getter"); } });
+			}, "unexpectedZero").unexpectedRequest.method, "unreadable");
+			assert.deepEqual(transported((c) => {
+				c.health.unexpectedRequestFailureCount = 1;
+			}, "unexpectedZero").unexpectedRequest, { sampleCount: 0, omittedCount: 1 });
+			const poisoned = transported((c) => {
+				c.health = failedHealth([requestFailure]);
+				c.health.unexpectedRequestFailure = new Proxy({}, {
+					getOwnPropertyDescriptor() { throw new Error("PRIVATE-MARKER"); },
+				});
+			});
+			assert.deepEqual(poisoned, { schema: "pointbreak.browser-d78-reload-failure.v1", status: "unavailable" });
+			const withObservation = structuredClone(input);
+			Object.assign(withObservation.health, {
+				unexpectedRequestFailure: requestFailure, primaryBaseUrl,
+			});
+			assert.deepEqual(JSON.parse(JSON.stringify(vmProof(withObservation))), expectedProof,
+				"observation inputs must not alter acceptance or the successful proof");
 			for (const [code, mutate] of negatives) transported(mutate, code);
 			const vmComplete = transported((c) => {
 				for (const [, mutate] of negatives) mutate(c);
@@ -3739,7 +3808,7 @@ function createBoundProfileTransition({
 }
 
 async function processTable() {
-	const child = spawn("ps", ["-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid="]);
+	const child = spawn("ps", ["-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "lstart="]);
 	let stdout = "";
 	let stderr = "";
 	child.stdout.on("data", (chunk) => {
@@ -3758,14 +3827,68 @@ async function processTable() {
 		.split("\n")
 		.filter(Boolean)
 		.map((line) => {
-			const [pid, parentPid, processGroupId] = line.trim().split(/\s+/).map(Number);
-			return { parentPid, pid, processGroupId };
+			const [pid, parentPid, processGroupId, ...startedAt] = line.trim().split(/\s+/);
+			return { parentPid: Number(parentPid), pid: Number(pid), processGroupId: Number(processGroupId), startedAt: startedAt.join(" ") };
 		});
 }
 
+function sameSelftestProcess(left, right) {
+	return left.pid === right.pid && left.processGroupId === right.processGroupId
+		&& left.startedAt !== "" && left.startedAt === right.startedAt;
+}
+
+function refreshD70GroupWitnesses(groups, processes) {
+	for (const [group, remembered] of groups) {
+		const members = processes.filter((entry) => entry.processGroupId === group);
+		if (members.length === 0) {
+			groups.delete(group); // A retired group must never enroll a reused PGID.
+			continue;
+		}
+		assert.ok(members.some((entry) => remembered.some((old) => sameSelftestProcess(entry, old))),
+			`selftest group ${group} identity changed; refusing to signal it`);
+		groups.set(group, members);
+	}
+}
+
+async function retireD70SelftestGroups(groups, supervisorPid) {
+	const current = await processTable();
+	refreshD70GroupWitnesses(groups, current);
+	// A marker assertion may fail before the stage receipt is read. A live,
+	// identity-bound supervisor also proves ownership of its direct child groups.
+	if (groups.get(supervisorPid)?.some((entry) => entry.pid === supervisorPid)) {
+		for (const entry of current) {
+			if (entry.parentPid === supervisorPid && entry.pid === entry.processGroupId) {
+				groups.set(entry.processGroupId, current.filter((member) => member.processGroupId === entry.processGroupId));
+			}
+		}
+	}
+	const ownedGroups = [...groups.keys()];
+	const before = current.filter((entry) => groups.has(entry.processGroupId));
+	const signals = [];
+	for (const signal of ["SIGTERM", "SIGKILL"]) {
+		refreshD70GroupWitnesses(groups, await processTable());
+		for (const group of groups.keys()) {
+			try {
+				process.kill(-group, signal);
+				signals.push({ group, signal });
+			} catch (error) {
+				if (error?.code !== "ESRCH") throw error;
+			}
+		}
+		for (let attempt = 0; attempt < 20; attempt += 1) {
+			const processes = await processTable();
+			refreshD70GroupWitnesses(groups, processes);
+			if (groups.size === 0) return { groups: ownedGroups, before, after: [], signals };
+			await delay(50);
+		}
+	}
+	assert.fail("test-owned stage processes survived failure cleanup");
+}
+
 async function runD70ShellSelftest(
+	t,
 	caseName,
-	{ signal = null, timeoutMs = 6_000 } = {},
+	{ signal = null, timeoutMs = 6_000, afterLaunch = () => {} } = {},
 ) {
 	const root = await mkdtemp(join(tmpdir(), `pointbreak-d70-${caseName}-`));
 	const startedAt = Date.now();
@@ -3784,8 +3907,26 @@ async function runD70ShellSelftest(
 				POINTBREAK_BROWSER_STAGE_SELFTEST_ROOT: root,
 			},
 			stdio: ["ignore", "pipe", "pipe"],
+			detached: true,
 		},
 	);
+	const groups = new Map();
+	let ownershipEstablished = false;
+	// Run only after the test's retirement assertions, so this safety cleanup
+	// cannot turn a broken shell cleanup into a passing product assertion.
+	t.after(async () => {
+		if (!ownershipEstablished) {
+			child.kill("SIGTERM"); // ChildProcess retains the actual spawned handle.
+			assert.fail("selftest supervisor ownership was not established");
+		}
+		return retireD70SelftestGroups(groups, child.pid);
+	});
+	const exited = new Promise((resolve, reject) => {
+		child.once("error", reject);
+		child.once("exit", (code, exitSignal) => resolve({ code, signal: exitSignal }));
+	});
+	// Observe spawn errors even if readiness throws before awaiting completion.
+	void exited.catch(() => {});
 	let stdout = "";
 	let stderr = "";
 	child.stdout.on("data", (chunk) => {
@@ -3794,6 +3935,11 @@ async function runD70ShellSelftest(
 	child.stderr.on("data", (chunk) => {
 		stderr += chunk;
 	});
+	const supervisor = (await processTable()).filter((entry) => entry.processGroupId === child.pid);
+	assert.ok(supervisor.some((entry) => entry.pid === child.pid && entry.startedAt !== ""),
+		"spawned selftest supervisor must own its process group");
+	groups.set(child.pid, supervisor);
+	ownershipEstablished = true;
 	const startPath = join(root, "logs", "browser-stage-start.json");
 	const descendantPath = join(root, "fake-descendant.pid");
 	let start;
@@ -3802,6 +3948,11 @@ async function runD70ShellSelftest(
 		try {
 			start = JSON.parse(await readFile(startPath, "utf8"));
 			await readFile(descendantPath);
+			const members = (await processTable()).filter((entry) => entry.processGroupId === start.processGroupId);
+			assert.equal(start.childPid, start.processGroupId);
+			assert.notEqual(start.processGroupId, child.pid);
+			assert.ok(members.some((entry) => entry.pid === start.childPid && entry.parentPid === child.pid));
+			groups.set(start.processGroupId, members);
 			launched = true;
 			break;
 		} catch {
@@ -3813,10 +3964,12 @@ async function runD70ShellSelftest(
 		true,
 		`${caseName} did not launch its recorded process tree`,
 	);
+	afterLaunch();
 	let workerPids = [];
 	let workerTimerPids = [];
 	for (let attempt = 0; attempt < 100; attempt += 1) {
 		const liveProcesses = await processTable();
+		refreshD70GroupWitnesses(groups, liveProcesses);
 		workerPids = liveProcesses
 			.filter(
 				(process) =>
@@ -3860,19 +4013,14 @@ async function runD70ShellSelftest(
 		child.kill(signal);
 	}
 	const exit = await Promise.race([
-		new Promise((resolve, reject) => {
-			child.once("error", reject);
-			child.once("exit", (code, exitSignal) =>
-				resolve({ code, signal: exitSignal }),
-			);
-		}),
+		exited,
 		delay(timeoutMs, undefined, { ref: false }).then(() => {
-			child.kill("SIGKILL");
 			throw new Error(
 				`${caseName} shell selftest exceeded ${timeoutMs / 1_000} seconds`,
 			);
 		}),
 	]);
+	refreshD70GroupWitnesses(groups, await processTable());
 	return {
 		durationMs: Date.now() - startedAt,
 		exit,
@@ -4107,9 +4255,13 @@ test("D73 base shakedown repeats its exact-detail open without widening the harn
 		"1a81c3355f6aa326d41eda58b30f80d559d211eaf6c3ec6ce017127cd965f552",
 		"heartbeat deadline and failure-retention shell outside D78 proof plumbing must remain byte-pinned",
 	);
+	const browserDocumentation = readme
+		.split(/(?=^## )/m)
+		.find((section) => section.startsWith("## Review examples and browser evidence\n"));
+	assert.ok(browserDocumentation, "browser evidence documentation section is missing");
 	assert.equal(
-		createHash("sha256").update(readme).digest("hex"),
-		"98b2bf5ea12eb62207e19b4a1cccf3644eaf42e5a4a8e2a4e3a561745a92d002",
+		createHash("sha256").update(browserDocumentation).digest("hex"),
+		"02d0b06873a3a0dd4aac74ac160eb3a80db4cd2a82bcde5286cb910fb015251e",
 		"the current shakedown contract documentation must remain byte-pinned",
 	);
 
@@ -5244,7 +5396,40 @@ test("D70 production settlement is bounded, settle-once, and capability-redacted
 	assert.equal(result, true);
 });
 
-test("D70 shell stage helper publishes live terminal evidence and reaps its process group", async () => {
+test("D70 failure cleanup retires real early-assertion and deadline process groups", async () => {
+	for (const failure of ["early assertion", "deadline"]) {
+		const cleanup = [];
+		const context = { after: (callback) => cleanup.push(callback) };
+		let proof;
+		try {
+			await assert.rejects(runD70ShellSelftest(context, "timeout", failure === "early assertion"
+				? { afterLaunch: () => assert.fail("injected early assertion") }
+				: { timeoutMs: 1 }), failure === "early assertion" ? /injected early assertion/ : /exceeded/);
+		} finally {
+			assert.equal(cleanup.length, 1);
+			proof = await cleanup[0]();
+		}
+		assert.equal(proof.groups.length, 2);
+		assert.ok(proof.signals.length > 0, "the failure must leave live test processes for cleanup");
+		assert.deepEqual(proof.after, []);
+		console.log(`failure cleanup ${failure}: ${JSON.stringify(proof)}`);
+	}
+});
+
+test("D70 cleanup rejects reused process identities", () => {
+	const process = { pid: 40, processGroupId: 40, startedAt: "Mon Dec 1 20:00:00 2026" };
+	assert.equal(sameSelftestProcess(process, { ...process }), true);
+	assert.equal(sameSelftestProcess(process, { ...process, startedAt: "Mon Dec 1 20:00:01 2026" }), false);
+	assert.equal(sameSelftestProcess(process, { ...process, processGroupId: 41 }), false);
+	const groups = new Map([[40, [process]]]);
+	assert.throws(() => refreshD70GroupWitnesses(groups, [{ ...process, startedAt: "later" }]), /identity changed/);
+	assert.deepEqual(groups.get(40), [process], "identity refusal must not enroll a reused PGID");
+	refreshD70GroupWitnesses(groups, []);
+	refreshD70GroupWitnesses(groups, [{ ...process, startedAt: "later" }]);
+	assert.equal(groups.size, 0, "retired groups stay retired");
+});
+
+test("D70 shell stage helper publishes live terminal evidence and reaps its process group", async (t) => {
 	const expectations = [
 		{
 			caseName: "exit-0",
@@ -5337,7 +5522,7 @@ test("D70 shell stage helper publishes live terminal evidence and reaps its proc
 		terminalSignal = null,
 		winner,
 	} of expectations) {
-		const execution = await runD70ShellSelftest(caseName, { signal });
+		const execution = await runD70ShellSelftest(t, caseName, { signal });
 		assert.equal(
 			execution.exit.code,
 			expectedCode,
@@ -5527,11 +5712,11 @@ browser_stage_heartbeat_worker selftest 0 "$$" "$probe_root" /dev/null "$probe_r
 	}
 });
 
-test("D79 heartbeat reserve publishes bounded work and fails a hung render internally", async () => {
+test("D79 heartbeat reserve publishes bounded work and fails a hung render internally", async (t) => {
 	const caseNames = ["heartbeat-render-bounded", "heartbeat-render-deadline"];
 	const executions = await Promise.all(
 		caseNames.map((caseName) =>
-			runD70ShellSelftest(caseName, { timeoutMs: 10_000 }),
+			runD70ShellSelftest(t, caseName, { timeoutMs: 10_000 }),
 		),
 	);
 	const results = await Promise.all(

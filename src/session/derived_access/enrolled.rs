@@ -35,7 +35,7 @@ fn fail(error: impl std::fmt::Display) -> ShoreError {
 
 /// One explicit O(H) rebuild. Failure preserves staging and never retries.
 pub(in crate::session) fn rebuild(
-    context: &ReadContext,
+    context: &mut ReadContext,
     cancelled: Arc<AtomicBool>,
 ) -> Result<GenerationPublication> {
     if context.profile() != DerivedAccessProfile::SqliteWalBodylessV1 {
@@ -49,12 +49,20 @@ pub(in crate::session) fn rebuild(
     let authority = StoreAuthorityLock::try_acquire_existing(context.store_dir())?
         .ok_or_else(|| fail("authority busy"))?;
     authority.validate_physical_root(context.store_dir())?;
+    #[cfg(windows)]
+    let admitted = context.recover_history(&authority)?;
     context.provision_rebuild_layout(&paths)?;
     let rebuild = paths.try_existing_rebuild_lease().map_err(fail)?;
     let (epoch, generation_id) = paths.next_generation().map_err(fail)?;
     // Provision the stable reader leaf before the first authority observation.
     context.provision_generation_lease(&paths, &generation_id)?;
     let inputs = completed_rebuild_inputs(context, &paths, &authority, &rebuild)?;
+    #[cfg(windows)]
+    if inputs.fence != admitted {
+        return Err(fail(
+            "completed authority changed between recovery admission and census",
+        ));
+    }
     if cancelled.load(Ordering::Acquire) {
         return Err(fail("cancelled"));
     }

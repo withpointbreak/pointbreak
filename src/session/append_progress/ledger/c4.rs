@@ -1,5 +1,6 @@
 //! Closed private append/restart protocol. No product route calls this module.
 use super::super::audit as budget;
+use super::super::read::{ProgressHistory, ProgressReadFence};
 use super::*;
 pub(in crate::session::append_progress) mod audit;
 use rusqlite::OptionalExtension;
@@ -266,6 +267,7 @@ pub(super) struct Snapshot {
     tail: Option<Receipt>,
     requested: Option<Receipt>,
     attempt_exists: bool,
+    plan_attempts: Option<PlanAttempts>,
     prefix_inventory: Option<audit::ValidatedPrefix>,
 }
 #[derive(Clone)]
@@ -275,11 +277,28 @@ struct Change {
     attempt: Option<Obligation>,
     receipt: Option<Receipt>,
 }
+#[derive(Clone, Debug)]
+struct PlanAttempts {
+    latest: Option<String>,
+    fresh: String,
+}
+
+#[derive(Clone)]
+enum AttemptLookup {
+    Exact(String),
+    Plan {
+        base: String,
+        key: String,
+        digest: String,
+        length: i64,
+    },
+}
+
 #[derive(Clone)]
 pub(super) struct Command {
     full_prefix: bool,
     key: Option<String>,
-    attempt: Option<String>,
+    attempt: Option<AttemptLookup>,
     change: Option<Change>,
     required_native: Option<JournalChangeStamp>,
 }
@@ -388,9 +407,91 @@ fn check_receipt_attempt(db: &Connection, r: &Receipt) -> Result<()> {
     }
     Ok(())
 }
+fn plan_base(operation: &str, key: &str) -> Result<String> {
+    sha256_json_hex(
+        &json!({"domain":"pointbreak.change-create-progress-attempt.v1",
+        "operationId":operation,"eventKey":key}),
+    )
+}
+
+impl AttemptLookup {
+    fn plan(operation: &str, prepared: &PreparedProgressEvent) -> Result<Self> {
+        let key = prepared.event().idempotency_key.clone();
+        Ok(Self::Plan {
+            base: plan_base(operation, &key)?,
+            key,
+            digest: sha256_bytes_hex(prepared.bytes()),
+            length: i64::try_from(prepared.bytes().len()).map_err(|_| fail("event byte length"))?,
+        })
+    }
+}
+
+fn attempt_exists(db: &Connection, attempt: &str) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT attempt_id FROM attempt WHERE attempt_id=?1",
+            [attempt],
+            budget::row,
+        )
+        .optional()
+        .map_err(sql)?
+        .is_some())
+}
+
+// The first physical attempt keeps its original v1 identifier. Subsequent attempts
+// form a contiguous sequence because selection and INTENT insertion are serialized
+// by the store authority lock. Probe only the attempt primary key; repeated cuts
+// cost logarithmically many indexed reads, independent of store history.
+fn plan_attempts(
+    db: &Connection,
+    base: &str,
+    key: &str,
+    digest: &str,
+    length: i64,
+) -> Result<PlanAttempts> {
+    let used = |id: &str| {
+        let matched = db.query_row(
+            "SELECT key=?2 AND expected_sha256=?3 AND expected_length=?4 FROM attempt WHERE attempt_id=?1",
+            params![id, key, digest, length], |row| { budget::row(row)?; row.get::<_, bool>(0) }
+        ).optional().map_err(sql)?;
+        match matched {
+            Some(false) => Err(fail("used plan attempt belongs to different signed bytes")),
+            _ => Ok(matched.is_some()),
+        }
+    };
+    if !used(base)? {
+        return Ok(PlanAttempts {
+            latest: None,
+            fresh: base.into(),
+        });
+    }
+    let retry = |ordinal: u64| {
+        sha256_json_hex(&json!({"domain":"pointbreak.change-progress-retry.v1",
+            "firstAttempt":base,"ordinal":ordinal}))
+    };
+    let mut last = 0;
+    let mut next = 1u64;
+    while used(&retry(next)?)? {
+        last = next;
+        next = next
+            .checked_mul(2)
+            .ok_or_else(|| fail("retry attempt sequence exhausted"))?;
+    }
+    while next - last > 1 {
+        let middle = last + (next - last) / 2;
+        if used(&retry(middle)?)? {
+            last = middle;
+        } else {
+            next = middle;
+        }
+    }
+    Ok(PlanAttempts {
+        latest: Some(if last == 0 { base.into() } else { retry(last)? }),
+        fresh: retry(next)?,
+    })
+}
 fn load(db: &Connection, inputs: &InitialInputs, command: &Command) -> Result<Snapshot> {
-    // Constant schema, two-row baseline, singleton, current attempt, tail and
-    // requested key only. Never count or enumerate attempts or receipts.
+    // Validate the fixed rows plus indexed lookups for the requested key and attempts.
     validate_schema(db)?;
     let binding = Binding::from_inputs(inputs)?;
     let (actual,head,prefix,native,state):(Binding,i64,String,String,String)=db.query_row(
@@ -472,20 +573,15 @@ fn load(db: &Connection, inputs: &InitialInputs, command: &Command) -> Result<Sn
             return Err(fail("requested receipt beyond head"));
         }
     }
-    let attempt_exists = match &command.attempt {
-        Some(attempt) => db
-            .query_row(
-                "SELECT attempt_id FROM attempt WHERE attempt_id=?1",
-                [attempt],
-                |r| {
-                    budget::row(r)?;
-                    r.get::<_, String>(0)
-                },
-            )
-            .optional()
-            .map_err(sql)?
-            .is_some(),
-        None => false,
+    let (attempt_exists, plan_attempts) = match &command.attempt {
+        Some(AttemptLookup::Exact(attempt)) => (attempt_exists(db, attempt)?, None),
+        Some(AttemptLookup::Plan {
+            base,
+            key,
+            digest,
+            length,
+        }) => (false, Some(plan_attempts(db, base, key, digest, *length)?)),
+        None => (false, None),
     };
     Ok(Snapshot {
         prefix_inventory: None,
@@ -493,20 +589,72 @@ fn load(db: &Connection, inputs: &InitialInputs, command: &Command) -> Result<Sn
         tail,
         requested,
         attempt_exists,
+        plan_attempts,
     })
 }
+enum CompletedHistory<'a> {
+    Existing(&'a ProgressHistory),
+    #[cfg(windows)]
+    Recover,
+}
+impl CompletedHistory<'_> {
+    fn for_snapshot(
+        &self,
+        evidence: &RetainedEvidence<'_>,
+        fence: &ProgressReadFence,
+    ) -> Result<ProgressHistory> {
+        match self {
+            Self::Existing(history) => {
+                let _ = (evidence, fence);
+                Ok((*history).clone())
+            }
+            #[cfg(windows)]
+            Self::Recover => ProgressHistory::acquire(evidence, fence),
+        }
+    }
+
+    /// Request-local entry/finish anchors never inherit historical coverage.
+    fn check_local(
+        &self,
+        evidence: &RetainedEvidence<'_>,
+        anchor: &JournalChangeStamp,
+    ) -> Result<()> {
+        #[cfg(windows)]
+        if match self {
+            Self::Recover => true,
+            Self::Existing(history) => history.has_interval(),
+        } {
+            return accept_check(anchor, &evidence.metered_journal_check(anchor, None)?);
+        }
+        accept_check(anchor, &evidence.journal_check(anchor)?)
+    }
+}
+
 /// Completed observation only: the native reader owns an explicit transaction.
 /// This deliberately does not call execute(), reconcile(), or any writer path.
 pub(in crate::session::append_progress) fn observe_completed(
     evidence: RetainedEvidence<'_>,
-) -> Result<super::super::read::ProgressReadFence> {
-    completed_scope(evidence, |_, _, _| Ok(())).map(|(fence, ())| fence)
+    history: &ProgressHistory,
+) -> Result<ProgressReadFence> {
+    completed_scope(evidence, CompletedHistory::Existing(history), |_, _, _| {
+        Ok(())
+    })
+    .map(|(fence, (), _)| fence)
+}
+
+#[cfg(windows)]
+pub(in crate::session::append_progress) fn recover_completed(
+    evidence: RetainedEvidence<'_>,
+) -> Result<(ProgressReadFence, ProgressHistory)> {
+    completed_scope(evidence, CompletedHistory::Recover, |_, _, _| Ok(()))
+        .map(|(fence, (), history)| (fence, history))
 }
 
 fn completed_scope<T>(
     evidence: RetainedEvidence<'_>,
+    continuity: CompletedHistory<'_>,
     inspect: impl FnOnce(&Connection, &Snapshot, &InitialInputs) -> Result<T>,
-) -> Result<(super::super::read::ProgressReadFence, T)> {
+) -> Result<(ProgressReadFence, T, ProgressHistory)> {
     evidence.validate_live()?;
     let anchor = evidence.journal_stamp()?;
     let reserve = budget::reserve_retirement(evidence.retirement_read_bytes()?)?;
@@ -514,7 +662,9 @@ fn completed_scope<T>(
     let mut owner = NativeSqlOwner::prepare(evidence, ScopeProfile::OrdinaryRead);
     let result = owner.open_native(&permit).and_then(|()| {
         owner.with_connection(&permit, |db, context| {
-            context.gate(db, &anchor)?;
+            context.evidence.validate_live()?;
+            continuity.check_local(&context.evidence, &anchor)?;
+            context.visit_roles(db)?;
             let snapshot = load(
                 db,
                 context.evidence.inputs(),
@@ -529,10 +679,7 @@ fn completed_scope<T>(
             if !snapshot.state.phase.completed() {
                 return Err(fail("recovery-required: progress obligation is pending"));
             }
-            context.gate(db, &snapshot.state.native)?;
-            let inspected = inspect(db, &snapshot, context.evidence.inputs())?;
-            context.gate(db, &snapshot.state.native)?;
-            let state = snapshot.state;
+            let state = &snapshot.state;
             let state_sha256 = sha256_json_hex(&json!({
                 "binding": state.binding, "head": state.head, "prefix": state.prefix,
                 "native": state.native, "phase": state.phase.text(),
@@ -541,11 +688,15 @@ fn completed_scope<T>(
             let fence = super::super::read::ProgressReadFence::completed(
                 &context.evidence,
                 state.head,
-                state.prefix,
-                state.native,
+                state.prefix.clone(),
+                state.native.clone(),
                 state_sha256,
             )?;
-            Ok((fence, inspected))
+            let history = continuity.for_snapshot(&context.evidence, &fence)?;
+            context.progress_gate(db, &history, &fence)?;
+            let inspected = inspect(db, &snapshot, context.evidence.inputs())?;
+            context.progress_gate(db, &history, &fence)?;
+            Ok((fence, inspected, history))
         })
     });
     // Both success and failure retire through exactly the same owned finish.
@@ -554,13 +705,10 @@ fn completed_scope<T>(
     drop(reserve);
     let finished = finished?;
     finished.evidence().validate_live()?;
-    accept_check(&anchor, &finished.evidence().journal_check(&anchor)?)?;
-    let (fence, inspected) = result?;
-    accept_check(
-        fence.native_stamp(),
-        &finished.evidence().journal_check(fence.native_stamp())?,
-    )?;
-    Ok((fence, inspected))
+    continuity.check_local(finished.evidence(), &anchor)?;
+    let (fence, inspected, history) = result?;
+    history.check(finished.evidence(), &fence)?;
+    Ok((fence, inspected, history))
 }
 
 fn canonical_option<T: Serialize>(v: &Option<T>) -> Result<Option<String>> {
@@ -716,7 +864,7 @@ fn validate_change(c: &Change, profile: ScopeProfile) -> Result<()> {
     Ok(())
 }
 fn boundary(at: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     super::super::consumer::boundary(at)?;
     #[cfg(test)]
     {
@@ -829,12 +977,19 @@ impl<'a> Session<'a> {
             .ok_or_else(|| fail("missing detached append snapshot"))
     }
     fn read(&self, key: Option<&str>, attempt: Option<&str>) -> Result<Snapshot> {
+        self.read_with_lookup(key, attempt.map(|id| AttemptLookup::Exact(id.into())))
+    }
+    fn read_with_lookup(
+        &self,
+        key: Option<&str>,
+        attempt: Option<AttemptLookup>,
+    ) -> Result<Snapshot> {
         self.step(
             ScopeProfile::Reconcile,
             Command {
                 full_prefix: false,
                 key: key.map(str::to_owned),
-                attempt: attempt.map(str::to_owned),
+                attempt,
                 change: None,
                 required_native: None,
             },
@@ -861,7 +1016,7 @@ impl<'a> Session<'a> {
         let command = Command {
             full_prefix: false,
             key: key.map(str::to_owned),
-            attempt: attempt.map(str::to_owned),
+            attempt: attempt.map(|id| AttemptLookup::Exact(id.into())),
             change: Some(change.clone()),
             required_native: Some(required.clone()),
         };
@@ -875,7 +1030,7 @@ impl<'a> Session<'a> {
                     Command {
                         full_prefix: false,
                         key: key.map(str::to_owned),
-                        attempt: attempt.map(str::to_owned),
+                        attempt: attempt.map(|id| AttemptLookup::Exact(id.into())),
                         change: None,
                         required_native: Some(required),
                     },
@@ -1146,6 +1301,119 @@ pub(in crate::session::append_progress) fn admit(
     Ok(())
 }
 
+/// Verify the named plan’s receipt prefix under the existing publication lock. No
+/// history census, derived repair or obligation settlement occurs here.
+#[cfg(any(target_os = "macos", windows))]
+pub(in crate::session::append_progress) fn validate_capture_prefix(
+    root: &NativeRootHandle,
+    guard: &StoreAuthorityLock,
+    request: &str,
+    actor: &str,
+    anchor: &super::super::consumer::CaptureAnchor,
+    operation: &str,
+    events: &[ShoreEvent],
+) -> Result<()> {
+    use crate::session::event::EventType::{
+        ChangeMembershipAsserted, ChangeRevisionRelationAsserted, WorkObjectProposed,
+    };
+    // The caller reconstructs the full plan from the signed admission and exact
+    // intent. Check its closed event sequence before reading any ledger receipts.
+    let mut kinds = events.iter().map(|event| event.event_type);
+    let supported = kinds.next() == Some(WorkObjectProposed)
+        && kinds.next() == Some(ChangeMembershipAsserted)
+        && kinds.all(|kind| kind == ChangeRevisionRelationAsserted);
+    #[cfg(any(target_os = "macos", windows))]
+    let supported = supported
+        || matches!(events, [event] if
+        event.event_type == crate::session::event::EventType::ReviewObservationRecorded
+        && operation == super::super::consumer::observation_operation_id(&event.idempotency_key));
+    if !supported || !hash64(&anchor.prefix) {
+        return Err(fail("invalid capture advance plan boundary"));
+    }
+    let session = Session::new(root, guard, request, actor)?;
+    let mut expected_head =
+        i64::try_from(anchor.head).map_err(|_| fail("capture advance head overflow"))?;
+    let mut prefix = anchor.prefix.clone();
+    let mut missing = false;
+    let mut expected_next = None;
+    let mut state = None;
+    for event in events {
+        let prepared = prepare(event.clone())?;
+        let mut snapshot = session.read_with_lookup(
+            Some(&event.idempotency_key),
+            Some(AttemptLookup::plan(operation, &prepared)?),
+        )?;
+        let attempts = snapshot.plan_attempts.take().expect("plan lookup");
+        let attempt = attempts.latest.unwrap_or(attempts.fresh);
+        if snapshot.state.binding.epoch != anchor.epoch {
+            return Err(fail("capture advance enrollment epoch changed"));
+        }
+        let expected = Receipt {
+            sequence: expected_head
+                .checked_add(1)
+                .ok_or_else(|| fail("capture advance head overflow"))?,
+            key: event.idempotency_key.clone(),
+            stored_sha256: sha256_bytes_hex(prepared.bytes()),
+            stored_length: i64::try_from(prepared.bytes().len())
+                .map_err(|_| fail("capture advance byte length"))?,
+            original_attempt: attempt,
+        };
+        match &snapshot.requested {
+            Some(actual) if !missing && actual == &expected => {
+                prefix = sha256_bytes_hex(&canonical_json_bytes(&json!({
+                    "domain":"pointbreak.append-progress-prefix.v1", "previousPrefixSha256":prefix,
+                    "head":expected.sequence, "receipt":expected,
+                }))?);
+                expected_head = expected.sequence;
+            }
+            Some(_) => {
+                return Err(fail(
+                    "capture advance requires a new proposal and its own contiguous exact receipts; use a new captured state",
+                ));
+            }
+            None => {
+                if !missing {
+                    expected_next = Some(expected);
+                }
+                missing = true;
+            }
+        }
+        state = Some(snapshot.state);
+    }
+    let state = state.ok_or_else(|| fail("empty capture advance"))?;
+    // Exact completed retries may outlive later completed work, but never settle
+    // an unrelated pending obligation as an incidental duplicate append.
+    if !missing {
+        if !state.phase.completed() {
+            return Err(fail(
+                "foreign pending obligation; finish its original operation before retry",
+            ));
+        }
+        return Ok(());
+    }
+    if state.head != expected_head || state.prefix != prefix {
+        let message = if matches!(events, [event] if event.event_type == crate::session::event::EventType::ReviewObservationRecorded)
+        {
+            "observation boundary changed before its receipt; verify the exact Revision and submit with a fresh review cursor and a new idempotency key"
+        } else {
+            "capture advance graph boundary changed after planning; inspect the current Revisions before planning a new operation"
+        };
+        return Err(fail(message));
+    }
+    if !state.phase.completed() {
+        let original = state.obligation()?;
+        if Some(original.receipt()) != expected_next
+            || original.previous_head != expected_head
+            || original.previous_prefix != prefix
+        {
+            return Err(fail(
+                "capture advance has a foreign pending obligation; retry its original operation",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::session::append_progress) fn reconcile(
     root: &NativeRootHandle,
     guard: &StoreAuthorityLock,
@@ -1169,11 +1437,47 @@ pub(in crate::session::append_progress) fn append(
     }
     let session = Session::new(root, guard, request, actor)?;
     let key = prepared.event().idempotency_key.as_str();
-    let mut snapshot = session.reconcile(
-        session.read(Some(key), Some(attempt))?,
-        Some(key),
-        Some(attempt),
-    )?;
+    let snapshot = session.read(Some(key), Some(attempt))?;
+    append_selected(session, snapshot, attempt, prepared)
+}
+
+/// A signed plan owns the logical event. After proven absence the physical
+/// attempt is spent. A receipted or presence-proved event keeps its attempt.
+pub(in crate::session::append_progress) fn append_planned(
+    root: &NativeRootHandle,
+    guard: &StoreAuthorityLock,
+    request: &str,
+    actor: &str,
+    operation: &str,
+    prepared: PreparedProgressEvent,
+) -> Result<(AppendExit, String)> {
+    let session = Session::new(root, guard, request, actor)?;
+    let key = prepared.event().idempotency_key.as_str();
+    let mut snapshot =
+        session.read_with_lookup(Some(key), Some(AttemptLookup::plan(operation, &prepared)?))?;
+    let attempts = snapshot.plan_attempts.take().expect("plan lookup");
+    let attempt = if let Some(receipt) = &snapshot.requested {
+        receipt.original_attempt.clone()
+    } else if snapshot.state.phase == Phase::ProvedPresent
+        && snapshot.state.obligation()?.key == key
+    {
+        snapshot.state.obligation()?.attempt_id.clone()
+    } else {
+        attempts.fresh
+    };
+    let result = append_selected(session, snapshot, &attempt, prepared)?;
+    Ok((result, attempt))
+}
+
+fn append_selected(
+    session: Session<'_>,
+    snapshot: Snapshot,
+    attempt: &str,
+    prepared: PreparedProgressEvent,
+) -> Result<AppendExit> {
+    let key = prepared.event().idempotency_key.as_str();
+    let root = session.root;
+    let mut snapshot = session.reconcile(snapshot, Some(key), Some(attempt))?;
     let hash = sha256_bytes_hex(prepared.bytes());
     let length = i64::try_from(prepared.bytes().len()).map_err(|_| fail("event byte length"))?;
     let duplicate = snapshot.requested.is_some();
@@ -1213,6 +1517,7 @@ pub(in crate::session::append_progress) fn append(
             Some(key),
             Some(attempt),
         )?;
+        boundary("after-new-intent")?;
     }
     boundary("before-publication")?;
     let mut evidence = session.capture(EvidenceStage::Append)?;

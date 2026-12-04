@@ -38,7 +38,7 @@ fn main() -> ExitCode {
     cli::run_main()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn private_data_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     use std::io::Read as _;
 
@@ -87,7 +87,7 @@ fn private_data_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
         }
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn private_data_command(_: Vec<std::ffi::OsString>) -> ExitCode {
     eprintln!("owned_process_required; native data entry unsupported on this platform");
     ExitCode::from(2)
@@ -345,7 +345,7 @@ fn private_audit_command(_: Vec<std::ffi::OsString>) -> ExitCode {
     ExitCode::from(2)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     fn terminal(_: pointbreak::session::OwnedProcessFailure) -> ! {
         // SAFETY: this branch owns the disposable process; never unwind.
@@ -353,7 +353,7 @@ fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     }
     if arguments.len() < 4 {
         eprintln!(
-            "private Change entry requires request, enroll-empty/resume, then change create arguments"
+            "private repository entry requires a request, enrollment mode and command arguments"
         );
         return ExitCode::from(2);
     }
@@ -363,30 +363,42 @@ fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     let mode = arguments[1].to_str();
     if !matches!(
         mode,
-        Some("enroll-empty" | "resume" | "resume-cut-after-presence")
+        Some(
+            "enroll-empty"
+                | "resume"
+                | "resume-cut-after-presence"
+                | "resume-cut-after-intent"
+                | "resume-step-events"
+        )
     ) {
         return ExitCode::from(2);
     }
     // SAFETY: selection precedes parsing and any worker/native setup. The only
-    // dispatch below is the audited synchronous Change-create handler.
+    // dispatch below admits synchronous Change mutations and the signed observation writer.
     let owner = unsafe {
         pointbreak::session::enter_owned_change_command(
             request.to_owned(),
             mode == Some("enroll-empty"),
             mode == Some("resume-cut-after-presence"),
+            mode == Some("resume-step-events"),
             terminal,
         )
     };
     match owner {
-        Ok(_owner) => cli::run_owned_change(arguments.into_iter().skip(2).collect()),
+        Ok(owner) => {
+            if mode == Some("resume-cut-after-intent") {
+                owner.cut_after_next_intent();
+            }
+            cli::run_owned_change(arguments.into_iter().skip(2).collect())
+        }
         Err(error) => {
             eprintln!("{error}");
             ExitCode::from(2)
         }
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn private_change_command(_: Vec<std::ffi::OsString>) -> ExitCode {
-    eprintln!("private Change consumer is admitted only for macOS development");
+    eprintln!("private Change consumer unavailable on this platform");
     ExitCode::from(2)
 }

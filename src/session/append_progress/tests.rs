@@ -11,6 +11,8 @@ mod enrollment_controls {
     use enrollment::{EvidenceRole as N, EvidenceStage as Stage, RetainedEvidence};
     use serde_json::{Value, json};
 
+    #[cfg(windows)]
+    use super::super::test_fixture::private_root_facts as s18_root_facts;
     use super::super::{enrollment, ledger};
     use super::native::private_acl::{
         Kind, SYSTEM, TokenFailure, absent_thread_token, fault, parse, token_user,
@@ -1238,6 +1240,47 @@ mod enrollment_controls {
                 }
                 _ => database(&path),
             };
+            #[cfg(windows)]
+            let root_facts = (kind == 0).then(|| {
+                super::super::owner::require_quiescent().unwrap();
+                (
+                    s18_root_facts(&path).unwrap(),
+                    s18_root_facts(foreign.path()).unwrap(),
+                )
+            });
+            #[cfg(windows)]
+            let unchanged_root = |at: &Path| {
+                let (original, destination_parent) = root_facts.as_ref().unwrap();
+                assert_eq!(&s18_root_facts(at).unwrap(), original);
+                assert_eq!(&s18_root_facts(foreign.path()).unwrap(), destination_parent);
+            };
+            #[cfg(windows)]
+            let absent = |at: &Path| {
+                assert_eq!(
+                    fs::symlink_metadata(at).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound,
+                    "S18 root control requires absence at {at:?}"
+                );
+            };
+            #[cfg(windows)]
+            let root_rename_control = |phase: &str| {
+                super::super::owner::require_quiescent().unwrap();
+                absent(&replacement);
+                unchanged_root(&path);
+                fs::rename(&path, &replacement).unwrap();
+                absent(&path);
+                unchanged_root(&replacement);
+                fs::rename(&replacement, &path).unwrap();
+                absent(&replacement);
+                unchanged_root(&path);
+                println!(
+                    "S18 root {phase}: same-root rename/return and unchanged identity/descriptor"
+                );
+            };
+            #[cfg(windows)]
+            if kind == 0 {
+                root_rename_control("before guard");
+            }
             let changed = std::rc::Rc::new(std::cell::Cell::new(false));
             let flag = changed.clone();
             let result = guarded(&path, |r, g| {
@@ -1268,6 +1311,11 @@ mod enrollment_controls {
                     vec![(checked_target, kind == 0)]
                 };
                 let check = ledger::access(r, g, &check_paths).unwrap();
+                #[cfg(windows)]
+                if kind == 0 {
+                    unchanged_root(&path);
+                    absent(&replacement);
+                }
                 match fs::rename(&target, &replacement) {
                     Ok(()) => {
                         if kind == 0 {
@@ -1279,7 +1327,14 @@ mod enrollment_controls {
                     }
                     Err(e) => {
                         #[cfg(windows)]
-                        assert_eq!(e.raw_os_error(), Some(32));
+                        if kind == 0 {
+                            assert!(matches!(e.raw_os_error(), Some(5 | 32)), "{e}");
+                            unchanged_root(&path);
+                            absent(&replacement);
+                            println!("S18 root held rename denied: raw={:?}", e.raw_os_error());
+                        } else {
+                            assert_eq!(e.raw_os_error(), Some(32));
+                        }
                         #[cfg(not(windows))]
                         panic!("unexpected rename failure: {e}");
                     }
@@ -1287,6 +1342,15 @@ mod enrollment_controls {
                 check.finish()
             });
             assert_eq!(result.is_err(), changed.get());
+            #[cfg(windows)]
+            if kind == 0 && !changed.get() {
+                // The same Access finished successfully above. All owned guards
+                // have now dropped; exclusion is attributed only to this bundle.
+                root_rename_control("after guard");
+                println!(
+                    "S18 root: exclusion associated with complete guard lifetime in this fixture"
+                );
+            }
             println!(
                 "S18 subject {kind}: replacement={}, otherwise native exclusion",
                 changed.get()
@@ -1297,8 +1361,6 @@ mod enrollment_controls {
     #[ignore = "diagnostic only: separately approved nonadmin owner-console sequence"]
     #[test]
     fn enrollment_s18_root_rename_diagnostic() {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use std::os::windows::io::AsHandle as _;
         type Diagnostic<T> = std::result::Result<T, Box<dyn std::error::Error>>;
         // SAFETY: the operator admits one isolated disposable diagnostic process.
         let _owner = unsafe { crate::session::append_progress::owner::isolated_test_owner() };
@@ -1317,16 +1379,7 @@ mod enrollment_controls {
                 }
             };
             let facts = |p: &Path| -> Diagnostic<_> {
-                let file = fs::OpenOptions::new()
-                    .access_mode(0x0002_0080)
-                    .share_mode(7)
-                    .custom_flags(0x0020_0000 | 0x0200_0000)
-                    .open(p)?;
-                let facts = native::windows_acl::borrowed_private_descriptor(
-                    file.as_handle(),
-                    p,
-                    Kind::Root,
-                )?;
+                let facts = s18_root_facts(p)?;
                 println!("S18 facts {p:?}: {facts:?}; nonimpersonating TokenUser equals owner");
                 Ok(facts) // Only detached values escape; the observation handle closes here.
             };
@@ -3303,35 +3356,102 @@ mod ledger_controls {
         println!("L13 ordinary path accepted and NUL refused by pure preflight");
         #[cfg(windows)]
         for unit in [0xd800, 0xdc00] {
-            use std::os::windows::ffi::OsStringExt;
+            use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
             let outer = test_root();
             let path = outer
                 .path()
                 .join(std::ffi::OsString::from_wide(&[b'n' as u16, unit]));
             std::fs::create_dir(&path).unwrap();
-            let g = guard(&path);
-            let r = root(&path);
-            let inputs = ledger::fixture_inputs(ledger::root_witness(&r).unwrap());
-            assert!(InitialLedger::create(&r, &g, &inputs).is_err());
-            assert!(!path.join("append-progress").exists());
-            let db = db_path(&path);
-            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let _guard = guard(&path);
+            let canonical = path.canonicalize().unwrap();
+            assert_eq!(
+                canonical
+                    .file_name()
+                    .unwrap()
+                    .encode_wide()
+                    .collect::<Vec<_>>(),
+                [b'n' as u16, unit],
+                "the native fixture must preserve the isolated surrogate"
+            );
+            let names_at = |at: &Path| {
+                std::fs::read_dir(at)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let initial_names = names_at(&canonical);
+            let no_subtree = || {
+                assert_eq!(names_at(&canonical), initial_names);
+                assert_eq!(
+                    std::fs::symlink_metadata(path.join("append-progress"))
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            };
+            // Current native admission rejects this ancestor spelling before a
+            // ledger handle can exist. Do not manufacture an admitted root to
+            // claim InitialLedger create/reopen coverage for these inputs.
+            let native_refusal = || {
+                let error = native::ntfs_candidate_root(&path)
+                    .err()
+                    .expect("isolated surrogate must fail actual native admission");
+                assert_eq!(error.to_string(), "invalid generated namespace leaf");
+            };
+            no_subtree();
+            native_refusal();
+            no_subtree();
+            let db = db_path(&canonical);
             let mut names = vec![db.clone()];
             for suffix in ["-wal", "-shm"] {
                 let mut name = db.as_os_str().to_os_string();
                 name.push(suffix);
                 names.push(PathBuf::from(name));
             }
+            // Independently exercise the production pure codec on each exact
+            // native DB/WAL/SHM path, without admitting a root or opening SQLite.
+            let codec_refusal = || {
+                for name in &names {
+                    assert_eq!(
+                        ledger::fixture_sqlite_paths(name).unwrap_err().to_string(),
+                        "initial progress ledger refused: unsupported Windows SQLite path"
+                    );
+                }
+            };
+            codec_refusal();
+            no_subtree();
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
             for name in &names {
                 std::fs::write(name, b"sentinel must remain exact").unwrap();
             }
-            assert!(InitialLedger::reopen(&r, &g, &inputs).is_err());
+            let directories = [
+                canonical.clone(),
+                canonical.join("append-progress"),
+                canonical.join("append-progress/incarnations"),
+                db.parent().unwrap().to_owned(),
+            ];
+            let before_names: Vec<_> = directories.iter().map(|dir| names_at(dir)).collect();
+            native_refusal();
+            codec_refusal();
+            assert_eq!(
+                directories
+                    .iter()
+                    .map(|dir| names_at(dir))
+                    .collect::<Vec<_>>(),
+                before_names,
+                "rejected admission and codec calls must create no sibling paths"
+            );
             for name in &names {
                 assert_eq!(std::fs::read(name).unwrap(), b"sentinel must remain exact");
             }
-            assert_eq!(std::fs::read_dir(db.parent().unwrap()).unwrap().count(), 3);
+            let actual_names = names_at(db.parent().unwrap());
+            let expected_names = names
+                .iter()
+                .map(|name| name.file_name().unwrap().to_os_string())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(actual_names, expected_names);
             println!(
-                "L13 Windows surrogate {unit:x} refused before SQLite open; sentinels unchanged"
+                "L13 Windows surrogate {unit:x}: actual native admission refused; independent production DB/WAL/SHM codec refused; exact sentinels preserved; no unpaired-root ledger create/reopen claim"
             );
         }
         let outer = test_root();

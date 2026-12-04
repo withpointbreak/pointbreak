@@ -22,7 +22,7 @@ pub use append_progress::{
     OwnedProcessFailure, enter_owned_data_command, run_disposable_append, run_disposable_audit,
     run_disposable_owner,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[doc(hidden)]
 pub use append_progress::{OwnedDataOperation, OwnedDataRequest, run_owned_data_request};
 #[cfg(feature = "bench")]
@@ -97,15 +97,15 @@ pub fn take_derived_write_diagnostics() -> Vec<ProjectionDiagnostic> {
         })
         .collect()
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[doc(hidden)]
 pub use append_progress::consumer::{
     OwnedChangeCommand, enter_owned_change_command, take_owned_change_diagnostic,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[doc(hidden)]
 pub use append_progress::with_owned_inspector_request;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[doc(hidden)]
 pub use derived_access::enrolled_inspector::{
     OwnedInspectorGeneration, OwnedInspectorPage, OwnedInspectorReader,
@@ -186,6 +186,9 @@ pub(crate) use store::{
     worktree_fingerprint_for_files,
 };
 pub(in crate::session) use store::{body_artifact, fingerprint, object_artifact, store_init};
+#[cfg(any(target_os = "macos", windows))]
+#[doc(hidden)]
+pub use workflow::capture_owned_change_revision;
 pub use workflow::review_summary::{
     ActorRelation, BackfillExclusion, COUNTED_INPUT_DIGEST_ALGORITHM, Count, CountedInputEntry,
     CountedInputKindCounts, CountedInputReceipt, CurrentAndHistorical, FirstCaptureResults,

@@ -203,6 +203,32 @@ pub(super) fn run(
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn run_owned(
+    args: ObservationArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ObservationCommand::Add(args) = args.command else {
+        return Err("the observation writer requires observation add".into());
+    };
+    if args.sign_key.is_none() {
+        return Err("enrolled observation add requires --sign-key".into());
+    }
+    if args.review_cursor.is_none()
+        || args.file.is_some()
+        || !args.supersedes.is_empty()
+        || !args.responds_to.is_empty()
+    {
+        return Err("the enrolled observation writer requires a Revision-level review cursor and no fact references".into());
+    }
+    let result = review_observation_add(*args, stdout, stderr);
+    if let Some(receipt) = pointbreak::session::take_owned_change_diagnostic() {
+        writeln!(stderr, "private-change-ack: {receipt}")?;
+    }
+    result
+}
+
 pub(super) fn run_with_public_read_context(
     args: ObservationArgs,
     context: PublicReadCommandContextV1,

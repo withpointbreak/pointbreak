@@ -11746,8 +11746,11 @@ To: ${snapshot2.route.to.revisionId} · ${snapshot2.route.to.objectArtifactConte
       clearTimeout(this.timer);
       if (!this.signal.aborted) this.controller.abort(reason);
     }
-    dispose() {
+    finishStaging() {
       clearTimeout(this.timer);
+    }
+    dispose() {
+      this.finishStaging();
       if (activeGenerationAttempt === this) activeGenerationAttempt = null;
     }
   };
@@ -11877,6 +11880,7 @@ To: ${snapshot2.route.to.revisionId} · ${snapshot2.route.to.objectArtifactConte
     let access = "derived";
     let fallbackValidated = false;
     let recoveryStatus = null;
+    let lastRefreshedRebuild = null;
     let recoveryError = null;
     let recoveryPending = null;
     let recoveryObservationEpoch = 0;
@@ -11917,7 +11921,9 @@ To: ${snapshot2.route.to.revisionId} · ${snapshot2.route.to.objectArtifactConte
     ), "renderRecovery");
     const acceptRecoveryStatus = /* @__PURE__ */ __name((decoded2) => {
       const becameCurrent = decoded2.servingCurrent && (recoveryStatus?.servingCurrent !== true || recoveryStatus.rebuildInFlight);
-      const completedRebuild = decoded2.child?.lastCompletedKind === "rebuild" && decoded2.child.lastCompletedOutcome === "succeeded" && decoded2.child.state === "completed" && decoded2.child.lastCompletedRequestId !== recoveryStatus?.child?.lastCompletedRequestId;
+      const child = decoded2.child;
+      const completedRebuild = child?.lastCompletedKind === "rebuild" && child.lastCompletedOutcome === "succeeded" && child.lastCompletedRequestId !== null && !decoded2.rebuildInFlight && (child.state === "completed" || child.state === "running" && child.operation !== null && child.lastCompletedOperation !== null && child.operation > child.lastCompletedOperation) && child.lastCompletedRequestId !== lastRefreshedRebuild;
+      if (completedRebuild) lastRefreshedRebuild = child.lastCompletedRequestId;
       recoveryStatus = decoded2;
       recoveryError = null;
       renderRecovery();
@@ -12388,7 +12394,7 @@ To: ${snapshot2.route.to.revisionId} · ${snapshot2.route.to.objectArtifactConte
           postflight,
           history2
         );
-        generationAttempt?.dispose();
+        generationAttempt?.finishStaging();
         const hasExactReading = route.kind !== "lens" && route.kind !== "timeline" && route.kind !== "event";
         const holdsManualReadingRetry = origin !== "route" && hasExactReading && exactReadingPresentation?.kind === "retryable_failure";
         const refreshesExactReading = origin !== "route" && hasExactReading && !holdsManualReadingRetry;
@@ -12892,7 +12898,7 @@ To: ${snapshot2.route.to.revisionId} · ${snapshot2.route.to.objectArtifactConte
           schedulePoll(pollDelayMs);
           return;
         }
-        if (activeGenerationAttempt !== null || generationNeedsRetry || pendingAuthorityTraversal?.epoch === requestEpoch) {
+        if (activeGenerationAttempt !== null || recoveryPending === "retry" || recoveryStatus?.child !== void 0 && recoveryStatus.rebuildInFlight || generationNeedsRetry || pendingAuthorityTraversal?.epoch === requestEpoch) {
           pollRequested = false;
           schedulePoll(pollDelayMs);
           return;

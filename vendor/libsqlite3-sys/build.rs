@@ -1,8 +1,6 @@
 use std::env;
 use std::path::Path;
 
-mod private_wrapper;
-
 #[cfg(all(feature = "loadable_extension", feature = "preupdate_hook"))]
 compile_error!("feature \"loadable_extension\" and feature \"preupdate_hook\" cannot be enabled at the same time");
 
@@ -60,31 +58,19 @@ fn check_private_configuration() {
         "private SQLite ABI: unsupported native target {target}");
     let rejected = ["CFLAGS", "CXXFLAGS", "CPPFLAGS", "CL", "_CL_",
         "LIBSQLITE3_FLAGS", "SQLITE_MAX_VARIABLE_NUMBER", "SQLITE_MAX_EXPR_DEPTH",
-        "SQLITE_MAX_COLUMN", "RUSTC_WRAPPER", "CC_KNOWN_WRAPPER_CUSTOM",
+        "SQLITE_MAX_COLUMN",
         "CRATE_CC_NO_DEFAULTS", "CC_FORCE_DISABLE", "CPATH", "C_INCLUDE_PATH",
         "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH"];
     for base in rejected {
         for name in private_env_names(base, &target) {
             println!("cargo:rerun-if-env-changed={name}");
-            assert!(private_wrapper::absent_or_disabled(&name, env::var_os(&name).as_deref()),
+            assert!(env::var_os(&name).is_none(),
                 "private SQLite ABI: external compiler configuration {name}");
         }
     }
-    for name in private_env_names("CC", &target) {
-        println!("cargo:rerun-if-env-changed={name}");
-        if let Some(value) = env::var_os(&name) {
-            // A real path may contain spaces; a shell command or wrapper may not.
-            let path = Path::new(&value);
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            assert!(!["ccache", "sccache", "distcc", "icecc", "cachepot", "buildcache"]
-                .contains(&stem), "private SQLite ABI: compiler wrappers are unsupported");
-            let plain = value.to_str().is_some_and(|s| !s.is_empty()
-                && !s.chars().any(char::is_whitespace)
-                && !s.contains('@') && !s.starts_with('-'));
-            assert!(path.is_file() || plain,
-                "private SQLite ABI: CC must name one compiler, without arguments");
-        }
-    }
+    // Compiler/cache executables are trusted build tools. Let cc resolve its
+    // supported wrapper syntax; validate the resulting command below instead
+    // of treating a wrapper basename (or Rust's wrapper setting) as a guarantee.
     for (name, value) in env::vars_os() {
         let Some(name) = name.to_str() else { continue };
         let upper = name.to_ascii_uppercase();
@@ -100,7 +86,7 @@ fn check_private_configuration() {
             upper == *flag || upper.starts_with(&format!("{flag}_"))
                 || upper.ends_with(&format!("_{flag}"))
         });
-        assert!(!override_flag || private_wrapper::absent_or_disabled(name, Some(value.as_os_str())),
+        assert!(!override_flag,
             "private SQLite ABI: external compiler flags {name}");
         assert!(!upper.starts_with("SQLITE_"),
             "private SQLite ABI: external engine configuration {name}");
@@ -119,8 +105,22 @@ fn check_private_compiler(compiler: &cc::Tool) {
         assert!(!matches!(name.as_str(), "CL" | "_CL_" | "CFLAGS" | "CPPFLAGS"),
             "private SQLite ABI: injected compiler environment {name}");
     }
+    let command = compiler.to_command();
+    let mut arguments = command.get_args();
+    if command.get_program() != compiler.path().as_os_str() {
+        // cc prepends the real compiler when launching a wrapper. This checks
+        // command structure, not the identity or trustworthiness of either tool.
+        assert_eq!(arguments.next(), Some(compiler.path().as_os_str()),
+            "private SQLite ABI: unexpected compiler command structure");
+    }
+    let arguments: Vec<_> = arguments.collect();
+    // cc 1.2.65 keeps trailing CC arguments in cc_wrapper_args, outside args().
+    // Keep the existing no-external-arguments policy, including ABI switches,
+    // while permitting the wrapper/compiler pair itself.
+    assert!(arguments.iter().copied().eq(compiler.args().iter().map(|a| a.as_os_str())),
+        "private SQLite ABI: external compiler arguments in CC");
     let mut definitions = std::collections::BTreeSet::new();
-    for arg in compiler.args() {
+    for arg in arguments {
         let arg = arg.to_str().expect("private SQLite ABI: non-text compiler flag");
         // No response file, preincluded header, alternate driver configuration,
         // preprocessor forwarding or plugin may supply uninspected definitions.
@@ -155,8 +155,7 @@ fn check_private_compiler(compiler: &cc::Tool) {
         assert!(definitions.contains(required),
             "private SQLite ABI: missing compiler definition {required}");
     }
-    println!("cargo:warning=private SQLite compiler: {} {:?}",
-        compiler.path().display(), compiler.args());
+    println!("cargo:warning=private SQLite compiler: {command:?}");
 }
 
 fn main() {

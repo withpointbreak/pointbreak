@@ -97,6 +97,21 @@ impl StoreAuthorityLock {
         Ok(())
     }
 
+    /// The first ordinary writer may need to create the lock file. Check the
+    /// enrollment marker before that creation, and recheck under authority.
+    pub(crate) fn acquire_ordinary(store_root: &Path) -> Result<Self> {
+        let path = store_root.join(STORE_AUTHORITY_LOCK_FILE);
+        if !path
+            .try_exists()
+            .map_err(|error| lock_error(&path, "inspect", error))?
+        {
+            super::capabilities::refuse_progress_store(store_root)?;
+        }
+        let guard = Self::acquire(store_root)?;
+        super::capabilities::refuse_progress_store(store_root)?;
+        Ok(guard)
+    }
+
     pub(crate) fn acquire(store_root: &Path) -> Result<Self> {
         let (key, path) = lock_key(store_root)?;
         #[cfg(any(test, feature = "longitudinal-counting"))]
@@ -138,7 +153,7 @@ impl StoreAuthorityLock {
 
     /// Enrolled callers retain the physical root and require the already
     /// provisioned authority leaf. No directory/leaf creation or symlink follow.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(in crate::session) fn try_acquire_existing(store_root: &Path) -> Result<Option<Self>> {
         Self::try_acquire_inner(store_root, false)
     }

@@ -183,14 +183,14 @@ impl JournalAdmission {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) struct RebuildEvent {
     pub(in crate::session) event: ShoreEvent,
     pub(in crate::session) validation_witness: String,
     pub(in crate::session) carrier_bytes: u64,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) struct CompletedRebuildInputs {
     pub(in crate::session) fence: crate::session::append_progress::ProgressReadFence,
     pub(in crate::session) events: Vec<RebuildEvent>,
@@ -199,7 +199,7 @@ pub(in crate::session) struct CompletedRebuildInputs {
 
 /// The explicit rebuild's O(H) read uses profile7 and never settles an obligation.
 /// Native authority is read independently, then matched to the complete prefix.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) fn completed_rebuild_inputs(
     context: &crate::session::append_progress::ReadContext,
     layout: &crate::session::derived_access::generation::GenerationLayout,
@@ -210,9 +210,13 @@ pub(in crate::session) fn completed_rebuild_inputs(
         return Err(fail("completed rebuild requires invocation budget"));
     }
     let evidence = RetainedEvidence::capture_rebuild_read(context, layout, authority, rebuild)?;
-    let (fence, (prefix, receipts)) = completed_scope(evidence, |db, snapshot, inputs| {
-        read_prefix_inner(db, inputs, snapshot, &snapshot.state.native, true)
-    })?;
+    let (fence, (prefix, receipts), _) = completed_scope(
+        evidence,
+        CompletedHistory::Existing(&context.history),
+        |db, snapshot, inputs| {
+            read_prefix_inner(db, inputs, snapshot, &snapshot.state.native, true)
+        },
+    )?;
     // All SQL is explicitly finished before opening native event/content N.
     let mut inventory = Inventory::scan_inner(context.store_dir(), true)?;
     if inventory.stored != prefix.expected {
@@ -267,9 +271,10 @@ pub(in crate::session) fn completed_rebuild_inputs(
     drop(entries);
     drop(inventory);
     authority.validate_physical_root(context.store_dir())?;
-    let after = observe_completed(RetainedEvidence::capture_rebuild_read(
-        context, layout, authority, rebuild,
-    )?)?;
+    let after = observe_completed(
+        RetainedEvidence::capture_rebuild_read(context, layout, authority, rebuild)?,
+        &context.history,
+    )?;
     if after != fence {
         return Err(fail("authority changed during completed rebuild census"));
     }

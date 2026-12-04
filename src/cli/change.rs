@@ -516,6 +516,11 @@ pub(super) fn run(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Public Change writes can initialize a signing key. Resolve the actual store
+    // before signer lookup so a refused command leaves the user's home untouched.
+    if let Some(repo) = args.write_store_repo() {
+        pointbreak::session::store_dir_for_repo(repo)?;
+    }
     match args.command {
         ChangeCommand::Profile(args) => run_profile(&args, stdout),
         ChangeCommand::List(args) => run_list(&args, stdout),
@@ -538,15 +543,16 @@ pub(super) fn run(
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn run_owned_create(
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn run_owned_mutation(
     args: ChangeArgs,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match args.command {
         ChangeCommand::Create(args) => run_create(args, stdout, stderr),
-        _ => Err("private owner admits only change create".into()),
+        ChangeCommand::Capture(args) => run_change_capture_mode(args, stdout, stderr, true),
+        _ => Err("private owner admits only change create or capture".into()),
     }
 }
 
@@ -569,7 +575,7 @@ fn run_create(
         ChangeCreateOptions::new(&args.repo, args.operation_id, descriptor),
     );
     let receipt = create_change(options)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if let Some(diagnostic) = pointbreak::session::take_owned_change_diagnostic() {
         writeln!(stderr, "private-change-ack: {diagnostic}")?;
     }
@@ -699,6 +705,15 @@ fn run_change_capture(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_change_capture_mode(args, stdout, stderr, false)
+}
+
+fn run_change_capture_mode(
+    args: ChangeCaptureArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    owned: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if args.predecessor.len() != args.predecessor_artifact_hash.len() {
         return Err("each --predecessor requires one --predecessor-artifact-hash".into());
     }
@@ -741,6 +756,12 @@ fn run_change_capture(
             RevisionId::new(revision),
             artifact_hash,
         )?);
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if owned {
+        let receipt = pointbreak::session::capture_owned_change_revision(operation)?;
+        common::surface_best_effort_skip(&skip, stderr);
+        return write(&args.format_args, stdout, &receipt);
     }
     let receipt = capture_change_revision(operation)?;
     common::surface_best_effort_skip(&skip, stderr);
@@ -826,6 +847,7 @@ fn run_migration(
             serde_json::from_slice(&std::fs::read(path)?)?;
         options = options.with_owner_decisions(decisions);
     }
+    pointbreak::session::store_dir_for_repo(&args.repo)?;
     if let Some(resolved) =
         common::resolve_and_surface_signer(&args.repo, args.sign_key.as_deref(), stderr)
     {

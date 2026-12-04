@@ -110,7 +110,7 @@ fn private_owned_append_binary_canary() {
     assert_eq!(result["finalized"], true);
     assert_eq!(result["head"], 1);
     assert_eq!(std::fs::read_dir(root.join("events")).unwrap().count(), 3);
-    // No process/environment bit turns the unimplemented shared transport on.
+    // The private data entry still requires a complete request.
     assert_eq!(invoke("__owned-data-v1", &json!({})).status.code(), Some(2));
 }
 #[test]

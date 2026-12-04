@@ -3,14 +3,14 @@ use std::path::PathBuf;
 
 use super::enrollment::{EvidenceRole, RetainedEvidence};
 use super::native;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use super::{ledger, owner};
 use crate::canonical_hash::sha256_json_hex;
 use crate::error::{Result, ShoreError};
 use crate::session::store::authority_lock::PhysicalFileIdentity;
 use crate::session::store::backend::JournalChangeStamp;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod rebuild;
 
 /// Each field comes from retained N and one completed native SQL snapshot.
@@ -72,27 +72,27 @@ impl ProgressReadFence {
             completed_state_sha256,
         })
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn selection_sha256(&self) -> &str {
         &self.selection_sha256
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn baseline_sha256(&self) -> &str {
         &self.baseline_sha256
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn capability_pair_sha256(&self) -> &str {
         &self.capability_pair_sha256
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn progress_epoch(&self) -> &str {
         &self.progress_epoch
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn head(&self) -> u64 {
         self.head
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn prefix_sha256(&self) -> &str {
         &self.prefix_sha256
     }
@@ -101,16 +101,76 @@ impl ProgressReadFence {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn observe(context: &ReadContext) -> Result<ProgressReadFence> {
     owner::require_quiescent()?;
-    ledger::c4::observe_completed(RetainedEvidence::capture_read(context)?)
+    ledger::c4::observe_completed(RetainedEvidence::capture_read(context)?, &context.history)
+}
+
+/// A historical interval can only shorten a check on the exact completed
+/// fence that produced it. Every use still verifies the current native suffix.
+#[derive(Default, Clone)]
+pub(super) struct ProgressHistory {
+    #[cfg(windows)]
+    proof: Option<
+        std::rc::Rc<(
+            ProgressReadFence,
+            crate::session::store::backend::ntfs_journal::fixed_target::VerifiedInterval,
+        )>,
+    >,
+}
+impl ProgressHistory {
+    #[cfg(windows)]
+    pub(super) fn for_request(&self) -> Self {
+        Self {
+            proof: self
+                .proof
+                .as_ref()
+                .map(|proof| std::rc::Rc::new((proof.0.clone(), proof.1.for_request()))),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn has_interval(&self) -> bool {
+        self.proof.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn acquire(
+        evidence: &RetainedEvidence<'_>,
+        fence: &ProgressReadFence,
+    ) -> Result<Self> {
+        let interval = evidence.verify_prefix(fence)?;
+        Ok(Self {
+            proof: Some(std::rc::Rc::new((fence.clone(), interval))),
+        })
+    }
+    pub(super) fn check(
+        &self,
+        evidence: &RetainedEvidence<'_>,
+        fence: &ProgressReadFence,
+    ) -> Result<()> {
+        #[cfg(windows)]
+        if let Some(proof) = &self.proof
+            && &proof.0 == fence
+        {
+            return super::ledger::accept_check(
+                fence.native_stamp(),
+                &evidence.metered_journal_check(fence.native_stamp(), Some(&proof.1))?,
+            );
+        }
+        super::ledger::accept_check(
+            fence.native_stamp(),
+            &evidence.journal_check(fence.native_stamp())?,
+        )
+    }
 }
 
 /// Actual clone admission and physical roots live across pre/query/post scopes.
 /// This context is never constructed by a stock/shared-host service.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) struct ReadContext {
+    pub(super) history: ProgressHistory,
     pub(super) root: native::NativeRootHandle,
     pub(super) repository_root: native::NativeRootHandle,
     pub(super) clone: crate::session::store::family_topology::CloneBindingGuard,
@@ -120,17 +180,60 @@ pub(in crate::session) struct ReadContext {
     store: PathBuf,
     profile: crate::session::derived_access::product_contract::DerivedAccessProfile,
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 impl ReadContext {
     pub(in crate::session) fn begin(
         repo: &std::path::Path,
         request: &str,
         actor: &str,
     ) -> Result<Self> {
+        let value = Self::admit(repo, request, actor)?;
+        value.observe()?;
+        Ok(value)
+    }
+
+    pub(super) fn for_operation(
+        owner: &super::OwnedDataCommand,
+        repo: &std::path::Path,
+        request: &str,
+        actor: &str,
+        rebuilding: bool,
+    ) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            let mut value = Self::admit(repo, request, actor)?;
+            if !rebuilding {
+                value.history = owner.published_history();
+                value.observe()?;
+            }
+            Ok(value)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (owner, rebuilding);
+            Self::begin(repo, request, actor)
+        }
+    }
+
+    #[cfg(windows)]
+    pub(in crate::session) fn recover_history(
+        &mut self,
+        authority: &crate::session::store::authority_lock::StoreAuthorityLock,
+    ) -> Result<ProgressReadFence> {
+        let evidence = RetainedEvidence::capture_authority_read(self, authority)?;
+        let (fence, history) = ledger::c4::recover_completed(evidence)?;
+        self.history = history;
+        Ok(fence)
+    }
+
+    fn admit(repo: &std::path::Path, request: &str, actor: &str) -> Result<Self> {
         owner::require_quiescent()?;
         super::enrollment::validate_request(request, true, "review_change_revision_progress_v1")?;
         let common = crate::paths::CommonDirPaths::resolve(repo)?;
+        #[cfg(target_os = "macos")]
         let repository = crate::paths::RepositoryPaths::resolve(repo)?;
+        #[cfg(windows)]
+        let repository_root = native::repository_root(repo)?;
         let clone =
             crate::session::store::family_topology::CloneBindingGuard::try_acquire_existing(
                 common.common_dir(),
@@ -148,11 +251,29 @@ impl ReadContext {
                 "private data entry requires a disposable clone-local store".into(),
             ));
         }
+        #[cfg(target_os = "macos")]
         let repository_root = native::read_root(repository.worktree_root())?;
+        #[cfg(windows)]
+        {
+            use crate::session::store::authority_lock::file_identity;
+            use crate::session::store::family_topology::ntfs;
+            let dot_git = ntfs::open(&repo.join(".git"), true, false, false)?;
+            let retained = clone
+                .retained_directories()
+                .last()
+                .ok_or_else(|| ShoreError::Message("missing Git common directory".into()))?
+                .1;
+            if file_identity(&dot_git)? != file_identity(retained)? {
+                return Err(ShoreError::Message(
+                    "current reads require a clone-local Git directory".into(),
+                ));
+            }
+        }
         let root = native::read_root(resolved.store_dir())?;
         let store = native::root_snapshot(&root)?.canonical;
         clone.validate(common.common_dir())?;
-        let value = Self {
+        Ok(Self {
+            history: ProgressHistory::default(),
             root,
             repository_root,
             clone,
@@ -161,10 +282,7 @@ impl ReadContext {
             actor: actor.into(),
             store,
             profile: resolved.derived_access_profile(),
-        };
-        // Complete bounded admission before a derived reader can use this context.
-        value.observe()?;
-        Ok(value)
+        })
     }
     pub(in crate::session) fn selected_event_bytes(&self, digest: &str) -> Result<Vec<u8>> {
         super::require_quiescent_data()?;
@@ -269,7 +387,17 @@ impl ReadContext {
             &self.clone,
             &self.common,
         )?;
-        if resolved.store_dir() != self.store || resolved.derived_access_profile() != self.profile {
+        #[cfg(target_os = "macos")]
+        let same_store = resolved.store_dir() == self.store;
+        #[cfg(windows)]
+        let same_store = resolved.store_dir()
+            == crate::paths::CommonDirPaths::from_common_dir(&self.common).store_dir()
+            && resolved
+                .store_dir()
+                .canonicalize()
+                .map_err(|e| ShoreError::Message(e.to_string()))?
+                == self.store;
+        if !same_store || resolved.derived_access_profile() != self.profile {
             return Err(ShoreError::Message(
                 "owned data store resolution changed".into(),
             ));
@@ -285,19 +413,7 @@ impl ReadContext {
         self.profile
     }
     pub(super) fn validate_resolution(&self) -> Result<()> {
-        owner::require_quiescent()?;
-        let repository = native::root_snapshot(&self.repository_root)?.canonical;
-        let resolved = crate::session::store::resolution::resolve_owned_data_store(
-            &repository,
-            &self.clone,
-            &self.common,
-        )?;
-        if resolved.store_dir() != self.store || resolved.derived_access_profile() != self.profile {
-            return Err(ShoreError::Message(
-                "owned data store resolution changed".into(),
-            ));
-        }
-        Ok(())
+        self.backend().map(|_| ())
     }
     pub(in crate::session) fn observe(&self) -> Result<ProgressReadFence> {
         observe(self)
@@ -309,6 +425,6 @@ impl ReadContext {
         owner::require_quiescent()?;
         let mut evidence = RetainedEvidence::capture_read(self)?;
         evidence.retain_scope_witnesses(retained)?;
-        ledger::c4::observe_completed(evidence)
+        ledger::c4::observe_completed(evidence, &self.history)
     }
 }

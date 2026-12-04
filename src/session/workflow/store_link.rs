@@ -243,13 +243,15 @@ pub fn link_store_to_family(options: StoreLinkOptions) -> Result<StoreLinkResult
     let derived_access_profile = DerivedAccessProfile::from_environment()
         .map_err(|error| ShoreError::Message(error.to_string()))?;
 
+    let source = clone_local_store_dir(&plan.worktree_root)?;
+    crate::session::store::capabilities::refuse_progress_store(&source)?;
+    crate::session::store::capabilities::refuse_progress_store(&plan.family_dir)?;
     // Preparation (all reversible until the binding flip):
     let created_family =
         ensure_family_store_scaffold(&plan.family_dir, &plan.slug, &plan.root_oids)?;
 
     // Fold the clone-local store forward. The verified fold + removal count +
     // retire-after-verify body lives in `fold_source_forward`.
-    let source = clone_local_store_dir(&plan.worktree_root)?;
     let fold = fold_source_forward(
         &source,
         &plan.family_dir,

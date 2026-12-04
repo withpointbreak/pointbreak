@@ -6,7 +6,7 @@
 //! files. Errors are stringified so the server can surface them to the UI as
 //! a JSON `error` body instead of crashing a connection thread.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) mod enrolled;
 
 use std::collections::{BTreeMap, BTreeSet};

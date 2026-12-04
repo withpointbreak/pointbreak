@@ -1635,6 +1635,7 @@
 		diagnostics,
 		requestLifecycleFailures,
 		requestHealth,
+		primaryBaseUrl,
 	}) {
 		diagnostics.expect(
 			requestLifecycleFailures.length === 0 &&
@@ -1662,6 +1663,15 @@
 				},
 			},
 		);
+		return {
+			requestLifecycleFailureCount: requestLifecycleFailures.length,
+			unexpectedRequestFailureCount: requestHealth.unexpectedRequestFailures.length,
+			admissibleProfileSupersessionCount: requestHealth.admissibleProfileSupersessionFailures.length,
+			profileSupersessionAdmissionWithinBound: requestHealth.profileSupersessionAdmissionWithinBound,
+			// Failure-only observation input, never a new admission or successful proof field.
+			unexpectedRequestFailure: requestHealth.unexpectedRequestFailureEvidence[0] ?? null,
+			primaryBaseUrl,
+		};
 	}
 
 	function createRequestHealthSnapshot({
@@ -1745,6 +1755,55 @@
 		const unexpected = own(health, "unexpectedRequestFailureCount");
 		const admissible = own(health, "admissibleProfileSupersessionCount");
 		const withinBound = own(health, "profileSupersessionAdmissionWithinBound");
+		const failure = own(health, "unexpectedRequestFailure");
+		const hasSample = Number.isSafeInteger(unexpected) && unexpected > 0 &&
+			failure !== null && typeof failure === "object" && !Array.isArray(failure);
+		const unexpectedRequest = {
+			sampleCount: hasSample ? 1 : 0,
+			omittedCount: Number.isSafeInteger(unexpected) && unexpected >= 0
+				? unexpected - (hasSample ? 1 : 0) : "unavailable",
+		};
+		if (hasSample) {
+			const attribution = own(failure, "attribution");
+			const client = own(failure, "clientSupersession");
+			const field = (object, key, allowed) => state(own(object, key), allowed);
+			const same = (object, left, right, type) => {
+				const a = own(object, left), b = own(object, right);
+				const valid = (value) => type === "number"
+					? Number.isSafeInteger(value) && value >= 0
+					: typeof value === "string" && value.length > 0;
+				return valid(a) && valid(b) ? a === b : "unavailable";
+			};
+			Object.assign(unexpectedRequest, {
+				method: field(failure, "method", ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
+				resourceType: field(failure, "resourceType", ["fetch", "xhr", "document", "script", "stylesheet", "image", "font", "other"]),
+				endpoint: clientSupersessionEndpoint(own(failure, "url"), own(health, "primaryBaseUrl")) ?? "other",
+				error: field(failure, "error", ["net::ERR_ABORTED", "net::ERR_FAILED", "net::ERR_CONNECTION_REFUSED", "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_CLOSED", "net::ERR_TIMED_OUT"]),
+				lifecyclePhase: field(attribution, "lifecyclePhase", ["preamble", "active"]),
+				requestState: field(attribution, "requestState", ["unobserved", "outstanding", "terminal", "retired", "retired-terminal"]),
+				clientRecordStatus: field(attribution, "clientRecordStatus", ["present", "headers-unavailable", "token-missing", "token-invalid", "lifecycle-inactive", "request-missing"]),
+				originCategory: field(attribution, "originCategory", ["primary-origin", "other-origin", "unknown"]),
+				initiator: field(attribution, "initiator", ["main-frame", "subframe", "unavailable"]),
+				retired: field(attribution, "retired", [true, false]),
+				sameDocument: same(attribution, "documentGeneration", "terminalDocumentGeneration", "number"),
+				sameVisit: same(attribution, "routeVisitId", "terminalRouteVisitId", "number"),
+				lookupStatus: field(client, "lookupStatus", ["complete", "unavailable"]),
+				signalBearing: field(client, "signalBearing", [true, false]),
+				reason: field(client, "reason", ["superseded"]),
+				abortCaller: field(client, "abortCaller", ["route-generation"]),
+				sourceEvent: field(client, "sourceRouteEventKind", ["hashchange", "replace-state"]),
+				abortEvent: field(client, "abortRouteEventKind", ["hashchange", "replace-state"]),
+				sourceEventLive: field(client, "sourceRouteEventLive", [true, false]),
+				dispatchOpen: field(client, "dispatchOpen", [true, false]),
+				fetchAtAbort: field(client, "fetchTerminalAtAbort", ["pending", "response", "fetch-reject", "fetch-reject-after-signal"]),
+				bodyAtAbort: field(client, "bodyTerminalAtAbort", ["pending", "resolved:json", "rejected:json", "resolved:text", "rejected:text"]),
+				fetchTerminal: field(client, "fetchTerminal", ["pending", "response", "fetch-reject", "fetch-reject-after-signal"]),
+				bodyTerminal: field(client, "bodyTerminal", ["pending", "resolved:json", "rejected:json", "resolved:text", "rejected:text"]),
+				sourceMatchesObserved: same(client, "sourceHash", "observedSourceHash", "string"),
+				abortMatchesTerminal: same(client, "abortHash", "terminalHash", "string"),
+				sourceMatchesAbort: same(client, "sourceHash", "abortHash", "string"),
+			});
+		}
 		const result = own(action, "resultKind");
 		const frameArray = Array.isArray(frames);
 		return {
@@ -1787,6 +1846,7 @@
 				frameKindOther: frameArray && frames.some((entry) => typeof own(entry, "navigationKind") === "string" && own(entry, "navigationKind") !== "reload"),
 			},
 			certification: certificationFlags,
+			unexpectedRequest,
 			health: {
 				requestLifecycleFailureCount: scalar(lifecycle), unexpectedRequestFailureCount: scalar(unexpected),
 				admissibleProfileSupersessionCount: scalar(admissible), profileSupersessionAdmissionWithinBound: scalar(withinBound),
@@ -2255,20 +2315,12 @@
 	let lastFocusedRequestHealth = null;
 	const recordCurrentFocusedRequestHealth = () => {
 		const requestHealth = requestHealthSnapshot();
-		recordFocusedRequestHealth({
+		lastFocusedRequestHealth = recordFocusedRequestHealth({
 			diagnostics,
 			requestLifecycleFailures,
 			requestHealth,
+			primaryBaseUrl: config.server.baseUrl,
 		});
-		lastFocusedRequestHealth = {
-			requestLifecycleFailureCount: requestLifecycleFailures.length,
-			unexpectedRequestFailureCount:
-				requestHealth.unexpectedRequestFailures.length,
-			admissibleProfileSupersessionCount:
-				requestHealth.admissibleProfileSupersessionFailures.length,
-			profileSupersessionAdmissionWithinBound:
-				requestHealth.profileSupersessionAdmissionWithinBound,
-		};
 		return lastFocusedRequestHealth;
 	};
 	await page.addInitScript({ content: clientAbortInitScript({ primaryBaseUrl: config.server.baseUrl }) });

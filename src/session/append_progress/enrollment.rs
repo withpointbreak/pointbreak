@@ -17,7 +17,7 @@ use crate::session::store::authority_lock::{PhysicalFileIdentity, StoreAuthority
 use crate::session::store::backend::{Journal, LocalJournal};
 use crate::session::store::capabilities::{self, SupportedReaderProfileV1};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod projection;
 
 fn refuse(detail: impl std::fmt::Display) -> ShoreError {
@@ -212,7 +212,7 @@ struct EvidenceObservation {
     #[cfg(target_os = "macos")]
     mode: u32,
     #[cfg(windows)]
-    descriptor: native::private_acl::Descriptor,
+    descriptor: Option<native::private_acl::Descriptor>,
 }
 fn observe_evidence(
     file: &fs::File,
@@ -241,7 +241,15 @@ fn observe_evidence(
         } else {
             Kind::File
         };
-        native::windows_acl::borrowed_private_descriptor(file.as_handle(), path, kind)?
+        if role == EvidenceRole::CloneDirectory {
+            // System-owned volume ancestors bind by physical identity. The store
+            // root and all private members still require their closed DACL.
+            (native::borrowed_metadata(file.as_handle())?, None)
+        } else {
+            let (meta, acl) =
+                native::windows_acl::borrowed_private_descriptor(file.as_handle(), path, kind)?;
+            (meta, Some(acl))
+        }
     };
     #[cfg(any(target_os = "macos", windows))]
     {
@@ -311,6 +319,16 @@ impl<'a> RetainedMember<'a> {
         })
     }
     fn capture(role: EvidenceRole, path: PathBuf, required: Option<bool>) -> Result<Self> {
+        Self::capture_with_barrier(role, path, required, false)
+    }
+    fn capture_with_barrier(
+        role: EvidenceRole,
+        path: PathBuf,
+        required: Option<bool>,
+        writer_barrier: bool,
+    ) -> Result<Self> {
+        #[cfg(not(windows))]
+        let _ = writer_barrier;
         // Only pre-SQL capture may inspect/open the fixed canonical namespace.
         // Some(true) requires presence, Some(false) absence, None permits either.
         if !exists(&path)? {
@@ -346,10 +364,15 @@ impl<'a> RetainedMember<'a> {
         {
             use std::os::windows::fs::OpenOptionsExt as _;
             options
-                .write(matches!(
-                    role,
-                    EvidenceRole::Progress | EvidenceRole::Incarnations | EvidenceRole::Incarnation
-                ))
+                .write(
+                    writer_barrier
+                        || matches!(
+                            role,
+                            EvidenceRole::Progress
+                                | EvidenceRole::Incarnations
+                                | EvidenceRole::Incarnation
+                        ),
+                )
                 .custom_flags(0x0020_0000 | if role.directory() { 0x0200_0000 } else { 0 });
         }
         let file = options.open(&path).map_err(io)?;
@@ -528,7 +551,7 @@ impl<'a> RetainedEvidence<'a> {
     }
 
     /// Capture N without acquiring, creating or borrowing a writer authority.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(super) fn capture_read(context: &'a super::read::ReadContext) -> Result<Self> {
         let mut evidence = Self::capture(
             &context.root,
@@ -919,6 +942,45 @@ impl<'a> RetainedEvidence<'a> {
             Err(refuse("unsupported journal observation"))
         }
     }
+    #[cfg(windows)]
+    fn events_handle(&self) -> Result<&std::fs::File> {
+        self.members
+            .iter()
+            .find(|m| m.role == EvidenceRole::Events)
+            .and_then(RetainedMember::file)
+            .ok_or_else(|| refuse("events evidence"))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn verify_prefix(
+        &self,
+        fence: &super::read::ProgressReadFence,
+    ) -> Result<crate::session::store::backend::ntfs_journal::fixed_target::VerifiedInterval> {
+        self.validate_live()?;
+        self.journal.borrow().verify_prefix(
+            self.events_handle()?,
+            fence.native_stamp(),
+            &super::audit::JournalWork,
+        )
+    }
+
+    #[cfg(windows)]
+    pub(super) fn metered_journal_check(
+        &self,
+        stamp: &crate::session::store::backend::JournalChangeStamp,
+        interval: Option<
+            &crate::session::store::backend::ntfs_journal::fixed_target::VerifiedInterval,
+        >,
+    ) -> Result<crate::session::store::backend::JournalChangeCheck> {
+        self.validate_live()?;
+        self.journal.borrow().verify_read(
+            self.events_handle()?,
+            stamp,
+            interval,
+            &super::audit::JournalWork,
+        )
+    }
+
     pub(super) fn journal_check(
         &self,
         before: &crate::session::store::backend::JournalChangeStamp,
@@ -926,15 +988,9 @@ impl<'a> RetainedEvidence<'a> {
         self.validate_live()?;
         #[cfg(windows)]
         {
-            let events = self
-                .members
-                .iter()
-                .find(|m| m.role == EvidenceRole::Events)
-                .ok_or_else(|| refuse("events evidence"))?;
-            self.journal.borrow_mut().changes_since(
-                events.file().ok_or_else(|| refuse("events absent"))?,
-                before,
-            )
+            self.journal
+                .borrow_mut()
+                .changes_since(self.events_handle()?, before)
         }
         #[cfg(not(windows))]
         {
@@ -1224,7 +1280,7 @@ fn create_file(
         retained.same(&file)?;
         // E6 in particular inspects the real EMPTY created selector before S.
         let check = ledger::access(root, guard, objects)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         super::consumer::validate_publication(&native::root_snapshot(root)?.canonical)?;
         file.write_all(bytes).map_err(io)?;
         file.sync_all().map_err(io)?;
@@ -1244,7 +1300,7 @@ fn publish(
     objects: &[(PathBuf, bool)],
 ) -> Result<()> {
     let check = ledger::access(root, guard, objects)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     super::consumer::validate_publication(canonical)?;
     let journal = LocalJournal::new(canonical);
     journal.create_record_once(key, bytes)?;

@@ -1,8 +1,11 @@
 //! Quiescent, descriptor-relative provisioning and publication for stable layout.
 //! No handle here survives into a native SQL scope.
 use std::fs::File;
+#[cfg(target_os = "macos")]
 use std::io::Write as _;
+#[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::MetadataExt as _;
 
 use super::*;
@@ -15,12 +18,17 @@ use crate::session::store::authority_lock::file_identity;
 fn fail(error: impl std::fmt::Display) -> ShoreError {
     ShoreError::Message(format!("owned rebuild namespace: {error}"))
 }
+#[cfg(windows)]
+use super::super::native::ntfs_recovery::{open_at, rename_at, write_at};
+
+#[cfg(target_os = "macos")]
 fn leaf(name: &str) -> Result<std::ffi::CString> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err(fail("invalid leaf"));
     }
     std::ffi::CString::new(name).map_err(fail)
 }
+#[cfg(target_os = "macos")]
 fn open_at(parent: &File, name: &str, directory: bool, create: bool) -> Result<File> {
     super::super::audit::visit()?;
     let name = leaf(name)?;
@@ -66,6 +74,7 @@ fn validate_at(parent: &File, name: &str, file: &File, directory: bool) -> Resul
     }
     Ok(())
 }
+#[cfg(target_os = "macos")]
 fn write_at(parent: &File, name: &str, bytes: &[u8]) -> Result<()> {
     super::super::audit::check()?;
     let raw_name = leaf(name)?;
@@ -87,7 +96,8 @@ fn write_at(parent: &File, name: &str, bytes: &[u8]) -> Result<()> {
     file.sync_all().map_err(fail)?;
     validate_at(parent, name, &file, false)
 }
-fn rename_at(from: &File, old: &str, to: &File, new: &str) -> Result<()> {
+#[cfg(target_os = "macos")]
+fn rename_at(from: &File, old: &str, to: &File, new: &str, _directory: bool) -> Result<()> {
     super::super::audit::check()?;
     let old = leaf(old)?;
     let new = leaf(new)?;
@@ -181,10 +191,12 @@ impl ReadContext {
         Ok(())
     }
     pub(in crate::session) fn provision_rebuild_layout(
-        &self,
+        &mut self,
         layout: &GenerationLayout,
     ) -> Result<()> {
         self.require_stable_layout(layout)?;
+        #[cfg(windows)]
+        native::ntfs_recovery::retain_writable_root(&mut self.root)?;
         let root = native::retained_root_file(&self.root)?;
         let dirs = Directories::open(root, true)?;
         let lock = open_at(root, "derived.rebuild.lock", false, true)?;
@@ -249,7 +261,7 @@ impl ReadContext {
         }
         generation.sync_all().map_err(fail)?;
         dirs.validate()?;
-        rename_at(&dirs.staging, id, &dirs.generations, id)?;
+        rename_at(&dirs.staging, id, &dirs.generations, id, true)?;
         validate_at(&dirs.generations, id, &generation, true)?;
         dirs.sync()?;
         native::root_snapshot(&self.root)?;
@@ -269,7 +281,13 @@ impl ReadContext {
         let bytes = canonical_json_bytes(&serde_json::to_value(publication)?)?;
         write_at(&dirs.publication_staging, &name, &bytes)?;
         dirs.validate()?;
-        rename_at(&dirs.publication_staging, &name, &dirs.publications, &name)?;
+        rename_at(
+            &dirs.publication_staging,
+            &name,
+            &dirs.publications,
+            &name,
+            false,
+        )?;
         dirs.sync()?;
         native::root_snapshot(&self.root)?;
         Ok(())

@@ -142,6 +142,9 @@ pub fn migrate_store_to_common_dir(
         sensitivity_excluded_path_count = Some(scan.excluded_path_count);
     }
 
+    let target = clone_local_store_dir(&worktree_root)?;
+    crate::session::store::capabilities::refuse_progress_store(&target)?;
+    crate::session::store::capabilities::refuse_progress_store(&source)?;
     // The retire path classifies the source by PHYSICAL FILE COUNTS, never
     // directory existence: the writer pre-creates empty events/ and
     // artifacts/… dirs, so a directory-existence test would misroute an
@@ -169,7 +172,6 @@ pub fn migrate_store_to_common_dir(
                 // recognizes: an entry it does not understand refuses. An
                 // absent husk stays absent (admission would create it).
                 if source.exists() {
-                    let target = clone_local_store_dir(&worktree_root)?;
                     let guard = admit_worktree_store_retirement(&source, &target)?;
                     result.record_retirement(
                         &source,
@@ -214,7 +216,6 @@ pub fn migrate_store_to_common_dir(
     // the source files an independent re-verification proves present in the
     // target. (The in-place flat-store relocation is a different migration and
     // must not be conflated.)
-    let target = clone_local_store_dir(&worktree_root)?;
     // Retirement takes the source store's authority lock before the fold reads
     // it and holds it through deletion, so no Pointbreak writer can land a record
     // between the fold and the verification.
@@ -573,6 +574,63 @@ mod tests {
         .unwrap();
 
         assert!(result.events_created >= 1);
+    }
+
+    #[test]
+    fn explicit_ephemeral_migration_preserves_protected_target_and_source() {
+        for directory_marker in [true, false] {
+            let repo = modified_repo();
+            seed_worktree_local_capture(&repo);
+            write_store_config(repo.path(), StoreMode::Ephemeral).unwrap();
+            let source = repo.path().join(".pointbreak/data");
+            let target = clone_local_store_dir(repo.path()).unwrap();
+            if directory_marker {
+                fs::create_dir_all(target.join("append-progress")).unwrap();
+            } else {
+                let activation_key = "store_capability_activation:review_change_revision_v1:root";
+                let key = crate::canonical_hash::sha256_bytes_hex(activation_key.as_bytes());
+                fs::create_dir_all(target.join("events")).unwrap();
+                fs::write(
+                    target.join("events").join(format!("{key}.json")),
+                    br#"{"minimumReaderProfile":"review_change_revision_progress_v1"}"#,
+                )
+                .unwrap();
+            }
+            let before_source = store_tree(&source);
+            let before_target = store_tree(&target);
+            for retire in [false, true] {
+                let error = migrate_store_to_common_dir(
+                    MigrateToCommonDirOptions::new(repo.path())
+                        .with_include_ephemeral(true)
+                        .with_retire_source(retire),
+                )
+                .unwrap_err();
+                assert!(
+                    error.to_string().contains("progress_reader_unavailable"),
+                    "{error}"
+                );
+                assert_eq!(store_tree(&source), before_source);
+                assert_eq!(store_tree(&target), before_target);
+            }
+        }
+    }
+
+    fn store_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn visit(dir: &Path, tree: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    tree.insert(path.clone(), None);
+                    visit(&path, tree);
+                } else {
+                    tree.insert(path.clone(), Some(fs::read(path).unwrap()));
+                }
+            }
+        }
+        let mut tree = Default::default();
+        visit(root, &mut tree);
+        tree
     }
 
     #[test]

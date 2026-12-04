@@ -215,6 +215,7 @@ fn prefix_fixture() -> (Connection, InitialInputs, Snapshot) {
         tail: Some(receipt),
         requested: None,
         attempt_exists: false,
+        plan_attempts: None,
         prefix_inventory: None,
     };
     (db, inputs, snapshot)
