@@ -34,6 +34,47 @@ pub(super) fn sign(event: &mut ShoreEvent, signer: &impl EventSigner) {
             .unwrap(),
     ));
 }
+#[test]
+fn plan_attempt_lookup_returns_the_latest_and_first_unused_attempt() {
+    let db = Connection::open_in_memory().unwrap();
+    for (_, ddl) in super::super::schema() {
+        db.execute_batch(&ddl).unwrap();
+    }
+    let key = "operation:event";
+    let base = plan_base("operation", key).unwrap();
+    let digest = sha256_bytes_hex(b"signed event");
+    let ids: Vec<_> = std::iter::once(base.clone()).chain((1..=5).map(|ordinal|
+        sha256_json_hex(&serde_json::json!({
+            "domain": "pointbreak.change-progress-retry.v1", "firstAttempt": base, "ordinal": ordinal
+        })).unwrap()
+    )).collect();
+    for (spent, next) in ids.iter().enumerate() {
+        let result = plan_attempts(&db, &base, key, &digest, 12).unwrap();
+        assert_eq!(
+            result.latest.as_ref(),
+            spent.checked_sub(1).map(|i| &ids[i])
+        );
+        assert_eq!(&result.fresh, next);
+        db.execute(
+            "INSERT INTO attempt VALUES(?1,?2,?3,?4)",
+            params![next, key, digest, 12],
+        )
+        .unwrap();
+    }
+    // A mismatched witness on an interior probe must refuse the lookup.
+    db.execute(
+        "UPDATE attempt SET expected_length=13 WHERE attempt_id=?1",
+        [&ids[4]],
+    )
+    .unwrap();
+    assert!(
+        plan_attempts(&db, &base, key, &digest, 12)
+            .unwrap_err()
+            .to_string()
+            .contains("different signed bytes")
+    );
+}
+
 fn assigned(name: &str) -> PathBuf {
     let parent = PathBuf::from(
         std::env::var_os("POINTBREAK_C4_FIXTURE_PARENT").expect("assigned C4 fixture parent"),

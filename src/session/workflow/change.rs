@@ -24,6 +24,7 @@ use crate::session::event::{
     build_change_link_asserted, build_membership_asserted, build_membership_withdrawn,
     build_revision_relation_asserted, build_revision_relation_withdrawn,
 };
+use crate::session::store::authority_lock::StoreAuthorityLock;
 use crate::session::store::capabilities::preflight_change_writer;
 use crate::session::store::resolution::resolve_change_write_store;
 use crate::session::{
@@ -499,6 +500,7 @@ pub fn create_change(options: ChangeCreateOptions) -> Result<ChangeOperationRece
         });
     }
     let write_store = resolve_change_write_store(&options.repo)?;
+    let _authority = StoreAuthorityLock::acquire_ordinary(write_store.store_dir())?;
     preflight_change_writer(write_store.backend().journal().as_ref())?;
     let plan = prepare_create_plan(&options, write_store.store_dir())?;
     preflight_change_writer(write_store.backend().journal().as_ref())?;
@@ -933,6 +935,8 @@ pub fn capture_change_revision(options: ChangeCaptureOptions) -> Result<ChangeCa
         graph_preconditions: checkpoint.graph_preconditions,
         events,
     };
+    // The capture writer released its lock after publishing the proposal.
+    let authority = StoreAuthorityLock::acquire_ordinary(write_store.store_dir())?;
     persist_operation_plan(&plan_path, &plan)?;
     let revision_events_created = capture.events_created;
     let revision_events_existing = capture.events_existing;
@@ -947,6 +951,7 @@ pub fn capture_change_revision(options: ChangeCaptureOptions) -> Result<ChangeCa
     )?;
     #[cfg(not(test))]
     let (receipt, derived) = execute_operation_plan_acknowledged(&repo, &write_store, plan, None)?;
+    drop(authority);
     let operation = CaptureOperationEvidence {
         receipt,
         derived,
@@ -1331,6 +1336,7 @@ fn execute_single_event_operation<P: EventPayload>(
     signing: &EventSigningOptions,
 ) -> Result<ChangeOperationReceiptV1> {
     let write_store = resolve_change_write_store(repo)?;
+    let _authority = StoreAuthorityLock::acquire_ordinary(write_store.store_dir())?;
     preflight_change_writer(write_store.backend().journal().as_ref())?;
     let plan_path = operation_plan_path(write_store.store_dir(), operation_id);
     let plan = if plan_path.exists() {
@@ -1692,6 +1698,55 @@ mod tests {
             OperationReceiptStateV1::Existing
         );
         assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn change_create_excludes_other_writers_during_plan_preparation() {
+        use crate::crypto::{EventSignatureBytes, SignerId, TestEd25519Signer};
+
+        struct CheckingSigner {
+            store: PathBuf,
+            signer: TestEd25519Signer,
+        }
+        impl EventSigner for CheckingSigner {
+            fn signer_id(&self) -> &SignerId {
+                self.signer.signer_id()
+            }
+            fn sign_event_message(&self, message: &[u8]) -> Result<EventSignatureBytes> {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            assert!(
+                                StoreAuthorityLock::try_acquire(&self.store)
+                                    .unwrap()
+                                    .is_none()
+                            );
+                        })
+                        .join()
+                        .unwrap();
+                });
+                self.signer.sign_event_message(message)
+            }
+        }
+
+        let repo = ready_repo();
+        let store = resolve_change_write_store(repo.path())
+            .unwrap()
+            .store_dir()
+            .to_owned();
+        let signer = CheckingSigner {
+            store: store.clone(),
+            signer: TestEd25519Signer::from_seed([42; 32]),
+        };
+        let options = ChangeCreateOptions::new(
+            repo.path(),
+            "change-operation:create-locked",
+            ChangeIdentityDescriptorV1::opaque_nonce([42; 32]),
+        );
+        let receipt = create_change(options.sign_with(signer)).unwrap();
+        assert!(receipt.complete);
+        assert!(operation_plan_path(&store, &receipt.operation_id).is_file());
+        assert!(StoreAuthorityLock::try_acquire(&store).unwrap().is_some());
     }
 
     #[test]

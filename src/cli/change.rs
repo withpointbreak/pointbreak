@@ -516,6 +516,11 @@ pub(super) fn run(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Public Change writes can initialize a signing key. Resolve the actual store
+    // before signer lookup so a refused command leaves the user's home untouched.
+    if let Some(repo) = args.write_store_repo() {
+        pointbreak::session::store_dir_for_repo(repo)?;
+    }
     match args.command {
         ChangeCommand::Profile(args) => run_profile(&args, stdout),
         ChangeCommand::List(args) => run_list(&args, stdout),
@@ -842,6 +847,7 @@ fn run_migration(
             serde_json::from_slice(&std::fs::read(path)?)?;
         options = options.with_owner_decisions(decisions);
     }
+    pointbreak::session::store_dir_for_repo(&args.repo)?;
     if let Some(resolved) =
         common::resolve_and_surface_signer(&args.repo, args.sign_key.as_deref(), stderr)
     {

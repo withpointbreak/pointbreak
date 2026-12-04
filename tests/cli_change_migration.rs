@@ -124,17 +124,39 @@ fn explicit_change_migration_requires_exact_acks_and_reaches_ready() {
     assert_eq!(profile["availability"], "ready");
 
     let recovery = GitRepo::new();
-    let restored = pointbreak_unprepared_env(
-        [
-            "change",
-            "migrate-restore",
-            "--backup",
-            backup.to_str().unwrap(),
-            "--target-repo",
-            recovery.path().to_str().unwrap(),
-        ],
-        &env,
+    let restore = || {
+        pointbreak_unprepared_env(
+            [
+                "change",
+                "migrate-restore",
+                "--backup",
+                backup.to_str().unwrap(),
+                "--target-repo",
+                recovery.path().to_str().unwrap(),
+            ],
+            &env,
+        )
+    };
+    let selector = recovery.path().join(".git/pointbreak/append-progress");
+    std::fs::create_dir_all(&selector).unwrap();
+    let target_tree = || {
+        support::snapshots::directory_tree(&[
+            recovery.path().join(".git"),
+            recovery.path().join(".pointbreak"),
+            home.path().to_owned(),
+        ])
+    };
+    let before = target_tree();
+    let refused = restore();
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("progress_reader_unavailable"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
     );
+    assert_eq!(target_tree(), before);
+    std::fs::remove_dir(&selector).unwrap();
+    let restored = restore();
     assert!(
         restored.status.success(),
         "restore stderr: {}",

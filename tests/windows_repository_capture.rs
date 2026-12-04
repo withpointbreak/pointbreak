@@ -218,6 +218,30 @@ fn interrupted_initial_capture_retains_repository_and_original_attempt() {
     let events = store.join("events");
     let operations = store.join("operations");
     let before = files(&events);
+    let mut spent = Vec::new();
+    let mut retained_plans = None;
+    for label in ["first", "second"] {
+        fixture.run(
+            &format!("intent-{label}"),
+            "resume-cut-after-intent",
+            true,
+            79,
+        );
+        let intent = owned_capture_ledger::capture_ledger_snapshot(
+            &store,
+            &fixture.evidence,
+            &format!("before-publication-{label}"),
+        );
+        assert_eq!(intent["phase"], "INTENT");
+        assert_eq!(files(&events), before);
+        let current_plans = files(&operations);
+        assert_eq!(
+            retained_plans.get_or_insert_with(|| current_plans.clone()),
+            &current_plans
+        );
+        spent.push(intent["obligation"].clone());
+    }
+    assert_ne!(spent[0]["attemptId"], spent[1]["attemptId"]);
     fixture.run("interrupted", "resume-cut-after-presence", true, 79);
     let cut = owned_capture_ledger::capture_ledger_snapshot(
         &store,
@@ -226,7 +250,17 @@ fn interrupted_initial_capture_retains_repository_and_original_attempt() {
     );
     assert_eq!(cut["phase"], "PROVED_PRESENT");
     let obligation = &cut["obligation"];
+    for absent in &spent {
+        assert_ne!(absent["attemptId"], obligation["attemptId"]);
+        for field in ["key", "expectedSha256", "expectedLength", "nextHead"] {
+            assert_eq!(absent[field], obligation[field]);
+        }
+    }
+    println!(
+        "PASS identical NTFS retries after two unpublished attempts preserve the signed plan and sequence"
+    );
     let plans = files(&operations);
+    assert_eq!(retained_plans.as_ref(), Some(&plans));
     let (plan_path, plan) = plans
         .iter()
         .find_map(|(path, bytes)| {

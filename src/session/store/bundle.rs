@@ -1467,6 +1467,48 @@ mod tests {
     }
 
     #[test]
+    fn direct_import_refuses_marked_or_busy_destinations_before_copying_artifacts() {
+        use crate::session::store::authority_lock::{
+            STORE_AUTHORITY_LOCK_FILE, StoreAuthorityLock,
+        };
+
+        let repo = modified_repo();
+        capture_worktree_review(CaptureOptions::new(repo.path())).unwrap();
+        let source = resolved_store_dir(repo.path());
+        assert!(!build_export_manifest(&source).unwrap().artifacts.is_empty());
+
+        let marked = tempfile::tempdir().unwrap();
+        fs::create_dir(marked.path().join("append-progress")).unwrap();
+        let error = import_store_bundle(&source, marked.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("progress_reader_unavailable"),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(marked.path()).unwrap().count(), 1);
+        assert!(marked.path().join("append-progress").is_dir());
+
+        let busy = tempfile::tempdir().unwrap();
+        let guard = StoreAuthorityLock::acquire(busy.path()).unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let error = import_store_bundle(&source, busy.path()).unwrap_err();
+                    assert!(
+                        error.to_string().contains("destination store writer busy"),
+                        "{error}"
+                    );
+                })
+                .join()
+                .unwrap();
+        });
+        assert!(busy.path().join(STORE_AUTHORITY_LOCK_FILE).is_file());
+        assert_eq!(fs::read_dir(busy.path()).unwrap().count(), 1);
+        drop(guard);
+        let imported = import_store_bundle(&source, busy.path()).unwrap();
+        assert!(imported.artifacts_created > 0 && imported.events_created > 0);
+    }
+
+    #[test]
     fn bundle_acknowledgement_counts_artifacts_and_attempts_no_projection() {
         use crate::session::{
             AuthorityWriteOutcomeV1 as Authority, DerivedWriteAvailabilityV1 as Derived,

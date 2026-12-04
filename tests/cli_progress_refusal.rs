@@ -1,36 +1,59 @@
 //! Ordinary repository commands must refuse a progress store before changing it.
 mod support;
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use support::git_repo::GitRepo;
 use support::pointbreak_unprepared;
-
-fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut entries = BTreeMap::new();
-    for entry in fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        if entry.file_type().unwrap().is_dir() {
-            entries.insert(path.clone(), None);
-            entries.extend(snapshot(&path));
-        } else {
-            entries.insert(path.clone(), Some(fs::read(path).unwrap()));
-        }
-    }
-    entries
-}
+use support::snapshots::directory_tree;
 
 #[test]
 fn public_commands_preserve_stores_with_either_enrollment_marker() {
+    for ephemeral in [false, true] {
+        verify_refusals(ephemeral);
+    }
+}
+
+fn verify_refusals(ephemeral: bool) {
     let repo = GitRepo::new();
     repo.write("a.txt", "original");
     repo.commit_all("base");
-    let store = repo.path().join(".git/pointbreak");
+    let repo_path = repo.path().to_str().unwrap();
+    let store = if ephemeral {
+        let mode = pointbreak_unprepared(["store", "mode", "ephemeral", "--repo", repo_path]);
+        assert!(
+            mode.status.success(),
+            "{}",
+            String::from_utf8_lossy(&mode.stderr)
+        );
+        repo.path().join(".pointbreak/data")
+    } else {
+        repo.path().join(".git/pointbreak")
+    };
+    // Obtain a valid migration request before marking its actual destination.
+    let dry = pointbreak_unprepared(["change", "migrate-dry-run", "--repo", repo_path]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let inputs = tempfile::tempdir().unwrap();
+    let dry_path = inputs.path().join("dry.json");
+    fs::write(&dry_path, &dry.stdout).unwrap();
+    let manifest = doc["manifestHash"].as_str().unwrap();
+    let cohort = doc["roots"][0]["cohortManifestHash"].as_str().unwrap();
+    let home = support::harness_home();
+    let backup = home.join("refused-backup");
+    let tree = || {
+        directory_tree(&[
+            repo.path().join(".pointbreak"),
+            repo.path().join(".git"),
+            home.clone(),
+        ])
+    };
     fs::create_dir_all(store.join("events")).unwrap();
     fs::create_dir_all(store.join("artifacts/objects")).unwrap();
     fs::write(store.join("artifacts/objects/keep"), b"original artifact").unwrap();
@@ -50,9 +73,13 @@ fn public_commands_preserve_stores_with_either_enrollment_marker() {
             )
             .unwrap();
         }
-        let before = snapshot(&store);
+        let before = tree();
+        assert_inspector_refuses_data(repo.path());
+        assert_eq!(before, tree(), "ordinary Inspector (ephemeral={ephemeral})");
         // These domain and maintenance routes take a repository and operate on
-        // its review store. Placement, key management and version have separate contracts.
+        // its resolved store. Store list/unlink/forget manage user-level families;
+        // enrollment requires a clone-local store. Store mode, key, identity and
+        // version likewise have separate contracts.
         let digest = "1".repeat(64);
         let revision = format!("rev:sha256:{digest}");
         for command in [
@@ -92,6 +119,7 @@ fn public_commands_preserve_stores_with_either_enrollment_marker() {
             "change withdraw-relation change-revision-relation:sha256:HASH --operation-id change-operation:test",
             "change link CHANGE CHANGE2 --relation related-work --operation-id change-operation:test",
             "change migrate-dry-run",
+            "change migrate --dry-run DRY --ack-manifest MANIFEST --ack-cohort-manifest COHORT --ack-minimum-reader review_change_revision_v1 --ack-v0-9-unsupported --backup BACKUP --operation-id matrix-migration",
             "observation list --exact-revision REV --track agent:r",
             "assessment show --exact-revision REV --track agent:r",
             "validation list --exact-revision REV --track agent:r",
@@ -101,6 +129,7 @@ fn public_commands_preserve_stores_with_either_enrollment_marker() {
             "change attention",
             "change create --operation-id change-operation:test --nonce HASH",
             "change capture --operation-id change-operation:test --initial-nonce HASH",
+            "store paths",
             "store status",
             "store derived status",
             "store derived build",
@@ -117,15 +146,59 @@ fn public_commands_preserve_stores_with_either_enrollment_marker() {
                 .replace("CHANGE", &format!("change:sha256:{digest}"))
                 .replace("REV", &revision)
                 .replace("HASH", &digest);
-            let mut args: Vec<OsString> = cmd.split_whitespace().map(OsString::from).collect();
+            let mut args: Vec<OsString> = cmd
+                .split_whitespace()
+                .map(|arg| match arg {
+                    "DRY" => dry_path.as_os_str().to_owned(),
+                    "BACKUP" => backup.as_os_str().to_owned(),
+                    "MANIFEST" => manifest.into(),
+                    "COHORT" => cohort.into(),
+                    _ => OsString::from(arg),
+                })
+                .collect();
             args.extend(["--repo".into(), repo.path().into()]);
-            let output = pointbreak_unprepared(args);
+            let output = if command.starts_with("change create ") {
+                support::pointbreak_unprepared_env(
+                    args,
+                    &[("POINTBREAK_ACTOR_ID", "actor:agent:reviewer")],
+                )
+            } else {
+                pointbreak_unprepared(args)
+            };
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             assert!(
                 !output.status.success() && diagnostic.contains("progress_reader_unavailable"),
                 "{command}: {diagnostic}"
             );
-            assert_eq!(before, snapshot(&store), "{command}");
+            assert_eq!(before, tree(), "{command} (ephemeral={ephemeral})");
         }
     }
+}
+
+fn assert_inspector_refuses_data(repo: &std::path::Path) {
+    use support::timing::{HANG_GUARD, poll_backoff};
+
+    let inspector = support::inspect::Inspector::spawn_current_authenticated_with_env(repo, &[]);
+    // The server reports the enrollment error on its child's stderr during
+    // initialization. Data requests receive the supervisor's unavailable response.
+    let deadline = std::time::Instant::now() + HANG_GUARD;
+    for attempt in 0.. {
+        let diagnostic = inspector.stderr_text();
+        if diagnostic.contains("progress_reader_unavailable") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Inspector enrollment refusal: {diagnostic}"
+        );
+        std::thread::sleep(poll_backoff(attempt));
+    }
+    let status = inspector.get_json("/api/derived-access/status");
+    assert_eq!(status["availability"], "unavailable");
+    assert_eq!(status["servingCurrent"], false);
+    let (http, error) = inspector.get_error("/api/v2/changes");
+    assert!(
+        http.starts_with("HTTP/1.1 503") && error["error"].is_string(),
+        "{http} {error}"
+    );
 }
