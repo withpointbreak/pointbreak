@@ -481,7 +481,9 @@ fn capture_review_with_policy(
     let worktree_root = write_store.worktree_root().to_path_buf();
     let store_dir = write_store.store_dir().to_path_buf();
     let storage = LocalStorage::new(&store_dir);
-    prepare_write_landing(&write_store, &storage)?;
+    // The checkpoint callback and artifact write precede the event append.
+    // Keep enrollment excluded until the complete ordinary capture returns.
+    let _authority = prepare_write_landing(&write_store, &storage)?;
 
     let PreparedCaptureMaterial {
         pathspecs,

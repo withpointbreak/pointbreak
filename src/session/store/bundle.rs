@@ -247,7 +247,17 @@ pub(crate) fn import_store_bundle_into_with_verification(
     let artifacts = read_source_artifacts(source_store_dir, &manifest)?;
     preflight_event_conflicts(target_event_store, &events)?;
 
-    let (artifacts_created, artifacts_existing) = commit_artifacts(target_store_dir, &artifacts)?;
+    let (artifacts_created, artifacts_existing) = if artifacts.is_empty() {
+        (0, 0)
+    } else {
+        super::capabilities::refuse_progress_store(target_store_dir)?;
+        let _guard = super::authority_lock::StoreAuthorityLock::try_acquire(target_store_dir)?
+            .ok_or_else(|| {
+                ShoreError::Message("destination store writer busy; retry the transfer".into())
+            })?;
+        super::capabilities::refuse_progress_store(target_store_dir)?;
+        commit_artifacts(target_store_dir, &artifacts)?
+    };
     let (events_created, events_existing, derived) = commit_events(target_event_store, &events)?;
     let mut diagnostics = Vec::new();
     let (acknowledgement, commit_order) = if events.is_empty() && artifacts.is_empty() {

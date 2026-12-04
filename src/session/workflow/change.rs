@@ -1582,20 +1582,10 @@ fn persist_operation_plan(path: &Path, plan: &ChangeOperationPlanV1) -> Result<(
     fs::create_dir_all(parent)
         .map_err(|error| io_error("create Change operation directory", parent, error))?;
     let bytes = crate::canonical_hash::canonical_json_bytes(&serde_json::to_value(plan)?)?;
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(mut file) => {
-            use std::io::Write as _;
-            file.write_all(&bytes)
-                .map_err(|error| io_error("write Change operation plan", path, error))?;
-            file.sync_all()
-                .map_err(|error| io_error("sync Change operation plan", path, error))?;
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+    use crate::storage::{CreateOutcome, Durability, LocalStorage};
+    match LocalStorage::new(parent).create_file_exclusive(path, &bytes, Durability::Durable)? {
+        CreateOutcome::Created => Ok(()),
+        CreateOutcome::AlreadyExists => {
             let bytes = fs::read(path)
                 .map_err(|error| io_error("read Change operation plan", path, error))?;
             let existing: ChangeOperationPlanV1 = serde_json::from_slice(&bytes)?;
@@ -1607,7 +1597,6 @@ fn persist_operation_plan(path: &Path, plan: &ChangeOperationPlanV1) -> Result<(
                 })
             }
         }
-        Err(error) => Err(io_error("create Change operation plan", path, error)),
     }
 }
 
@@ -2510,6 +2499,32 @@ mod tests {
             .events()
             .len();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn ordinary_capture_excludes_enrollment_before_artifact_publication() {
+        let root = ready_repo();
+        std::fs::write(root.path().join("sample.txt"), "prepared\n").unwrap();
+        let store = crate::paths::CommonDirPaths::resolve(root.path())
+            .unwrap()
+            .store_dir();
+        let capture = super::super::capture::capture_change_review_with_preappend(
+            crate::session::CaptureOptions::new(root.path()),
+            |_| {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                    assert!(crate::session::store::authority_lock::StoreAuthorityLock::try_acquire(&store).unwrap().is_none());
+                }).join().unwrap()
+                });
+                Ok(())
+            },
+        );
+        capture.unwrap();
+        assert!(
+            crate::session::store::authority_lock::StoreAuthorityLock::try_acquire(&store)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

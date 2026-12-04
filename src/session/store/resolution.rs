@@ -434,6 +434,7 @@ pub(crate) fn event_store_for_explicit_target(
     store_dir: &Path,
     profile: DerivedAccessProfile,
 ) -> Result<EventStore> {
+    super::capabilities::refuse_progress_store(store_dir)?;
     let event_store = EventStore::open(store_dir);
     if profile == DerivedAccessProfile::Off {
         return Ok(event_store);
@@ -510,7 +511,7 @@ pub(crate) fn resolve_change_write_store(repo: impl AsRef<Path>) -> Result<Write
 pub(crate) fn prepare_write_landing(
     write_store: &WriteStore,
     storage: &LocalStorage,
-) -> Result<()> {
+) -> Result<super::authority_lock::StoreAuthorityLock> {
     prepare_store_writer_at(
         storage,
         write_store.store_dir(),

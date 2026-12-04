@@ -242,9 +242,8 @@ impl EventStore {
         let authority = self
             .files
             .as_ref()
-            .map(|files| StoreAuthorityLock::acquire(&files.store_dir))
+            .map(|files| StoreAuthorityLock::acquire_ordinary(&files.store_dir))
             .transpose()?;
-        self.refuse_progress_profile()?;
         preflight_current_product(self.journal.as_ref())?;
         Ok(EventWriteBatch {
             store: self,
@@ -266,9 +265,8 @@ impl EventStore {
         let _authority = self
             .files
             .as_ref()
-            .map(|files| StoreAuthorityLock::acquire(&files.store_dir))
+            .map(|files| StoreAuthorityLock::acquire_ordinary(&files.store_dir))
             .transpose()?;
-        self.refuse_progress_profile()?;
         preflight_current_product(self.journal.as_ref())?;
         validate_event(event, None)?;
         let bytes = serde_json::to_vec(event)?;
@@ -307,9 +305,8 @@ impl EventStore {
         let _authority = self
             .files
             .as_ref()
-            .map(|files| StoreAuthorityLock::acquire(&files.store_dir))
+            .map(|files| StoreAuthorityLock::acquire_ordinary(&files.store_dir))
             .transpose()?;
-        self.refuse_progress_profile()?;
         preflight_change_writer(self.journal.as_ref())?;
         validate_event(event, None)?;
         let bytes = serde_json::to_vec(event)?;
@@ -806,7 +803,8 @@ mod tests {
                 .to_string()
                 .contains("progress_reader_unavailable")
         );
-        assert!(!root.path().join("events").exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert!(root.path().join("append-progress").is_dir());
     }
 
     #[test]
@@ -1077,35 +1075,37 @@ mod tests {
         )
         .unwrap();
         let store = EventStore::from_backend(&backend);
-        let scope = counting_scope('b');
-        scope.record_execution_actor_once(InteractionActorV1::ProductWriter);
-        let mut outcomes = Vec::new();
+        for (scope_id, offset, expected_opens) in [('b', 0, 4), ('c', 3, 3)] {
+            let scope = counting_scope(scope_id);
+            scope.record_execution_actor_once(InteractionActorV1::ProductWriter);
+            let mut outcomes = Vec::new();
 
-        {
-            let _guard = scope.enter();
-            let _actor = scope.enter_actor_scope(InteractionActorV1::ProductWriter);
-            let batch = store.begin_current_product_batch().unwrap();
-            for ordinal in 0..3 {
-                let event = review_initialized_event_for(&format!("journal:batch-{ordinal}"));
-                outcomes.push(batch.record_event_once(&event).unwrap());
+            {
+                let _guard = scope.enter();
+                let _actor = scope.enter_actor_scope(InteractionActorV1::ProductWriter);
+                let batch = store.begin_current_product_batch().unwrap();
+                for ordinal in offset..offset + 3 {
+                    let event = review_initialized_event_for(&format!("journal:batch-{ordinal}"));
+                    outcomes.push(batch.record_event_once(&event).unwrap());
+                }
             }
-        }
 
-        assert_eq!(outcomes, vec![EventWriteOutcome::Created; 3]);
-        let snapshot = scope.snapshot();
-        assert_eq!(snapshot.counters.directory_entries_walked, 0);
-        // Count the profile probe in addition to the two capability reads.
-        assert_eq!(snapshot.counters.carrier_opens, 3);
-        assert_eq!(snapshot.counters.change_capability_carriers_opened, 2);
-        assert_eq!(snapshot.lock_facts.len(), 1);
-        assert_eq!(
-            snapshot.lock_facts[0].kind,
-            InteractionLockKindV1::Authority
-        );
-        assert_eq!(
-            snapshot.lock_facts[0].acquisition,
-            InteractionLockAcquisitionV1::Physical
-        );
+            assert_eq!(outcomes, vec![EventWriteOutcome::Created; 3]);
+            let snapshot = scope.snapshot();
+            assert_eq!(snapshot.counters.directory_entries_walked, 0);
+            // The first batch also checks the profile before creating the lock file.
+            assert_eq!(snapshot.counters.carrier_opens, expected_opens);
+            assert_eq!(snapshot.counters.change_capability_carriers_opened, 2);
+            assert_eq!(snapshot.lock_facts.len(), 1);
+            assert_eq!(
+                snapshot.lock_facts[0].kind,
+                InteractionLockKindV1::Authority
+            );
+            assert_eq!(
+                snapshot.lock_facts[0].acquisition,
+                InteractionLockAcquisitionV1::Physical
+            );
+        }
     }
 
     #[test]
