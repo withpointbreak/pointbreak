@@ -431,7 +431,7 @@ fn attempt_exists(db: &Connection, attempt: &str) -> Result<bool> {
         .query_row(
             "SELECT attempt_id FROM attempt WHERE attempt_id=?1",
             [attempt],
-            |row| budget::row(row),
+            budget::row,
         )
         .optional()
         .map_err(sql)?
