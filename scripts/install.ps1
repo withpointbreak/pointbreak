@@ -312,7 +312,7 @@ function Install-Pointbreak {
 
         Assert-ArchiveLayout -ArchivePath $archivePath -ArchiveName $archiveName
         Write-Host "Verified release archive layout."
-        Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir
+        [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $extractDir)
         foreach ($entry in @("pointbreak.exe", "LICENSE", "NOTICE")) {
             $entryPath = Join-Path $extractDir $entry
             if (-not (Test-RegularFile -Path $entryPath)) {

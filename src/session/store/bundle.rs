@@ -247,7 +247,17 @@ pub(crate) fn import_store_bundle_into_with_verification(
     let artifacts = read_source_artifacts(source_store_dir, &manifest)?;
     preflight_event_conflicts(target_event_store, &events)?;
 
-    let (artifacts_created, artifacts_existing) = commit_artifacts(target_store_dir, &artifacts)?;
+    let (artifacts_created, artifacts_existing) = if artifacts.is_empty() {
+        (0, 0)
+    } else {
+        super::capabilities::refuse_progress_store(target_store_dir)?;
+        let _guard = super::authority_lock::StoreAuthorityLock::try_acquire(target_store_dir)?
+            .ok_or_else(|| {
+                ShoreError::Message("destination store writer busy; retry the transfer".into())
+            })?;
+        super::capabilities::refuse_progress_store(target_store_dir)?;
+        commit_artifacts(target_store_dir, &artifacts)?
+    };
     let (events_created, events_existing, derived) = commit_events(target_event_store, &events)?;
     let mut diagnostics = Vec::new();
     let (acknowledgement, commit_order) = if events.is_empty() && artifacts.is_empty() {
@@ -1454,6 +1464,48 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn direct_import_refuses_marked_or_busy_destinations_before_copying_artifacts() {
+        use crate::session::store::authority_lock::{
+            STORE_AUTHORITY_LOCK_FILE, StoreAuthorityLock,
+        };
+
+        let repo = modified_repo();
+        capture_worktree_review(CaptureOptions::new(repo.path())).unwrap();
+        let source = resolved_store_dir(repo.path());
+        assert!(!build_export_manifest(&source).unwrap().artifacts.is_empty());
+
+        let marked = tempfile::tempdir().unwrap();
+        fs::create_dir(marked.path().join("append-progress")).unwrap();
+        let error = import_store_bundle(&source, marked.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("progress_reader_unavailable"),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(marked.path()).unwrap().count(), 1);
+        assert!(marked.path().join("append-progress").is_dir());
+
+        let busy = tempfile::tempdir().unwrap();
+        let guard = StoreAuthorityLock::acquire(busy.path()).unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let error = import_store_bundle(&source, busy.path()).unwrap_err();
+                    assert!(
+                        error.to_string().contains("destination store writer busy"),
+                        "{error}"
+                    );
+                })
+                .join()
+                .unwrap();
+        });
+        assert!(busy.path().join(STORE_AUTHORITY_LOCK_FILE).is_file());
+        assert_eq!(fs::read_dir(busy.path()).unwrap().count(), 1);
+        drop(guard);
+        let imported = import_store_bundle(&source, busy.path()).unwrap();
+        assert!(imported.artifacts_created > 0 && imported.events_created > 0);
     }
 
     #[test]

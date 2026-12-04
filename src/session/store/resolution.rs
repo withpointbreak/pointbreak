@@ -434,6 +434,7 @@ pub(crate) fn event_store_for_explicit_target(
     store_dir: &Path,
     profile: DerivedAccessProfile,
 ) -> Result<EventStore> {
+    super::capabilities::refuse_progress_store(store_dir)?;
     let event_store = EventStore::open(store_dir);
     if profile == DerivedAccessProfile::Off {
         return Ok(event_store);
@@ -510,7 +511,7 @@ pub(crate) fn resolve_change_write_store(repo: impl AsRef<Path>) -> Result<Write
 pub(crate) fn prepare_write_landing(
     write_store: &WriteStore,
     storage: &LocalStorage,
-) -> Result<()> {
+) -> Result<super::authority_lock::StoreAuthorityLock> {
     prepare_store_writer_at(
         storage,
         write_store.store_dir(),
@@ -524,7 +525,46 @@ pub(crate) fn resolve_store(repo: impl AsRef<Path>) -> Result<StoreResolution> {
     resolve_store_with_derived_access_profile(repo, derived_access_profile)
 }
 
+#[cfg(any(target_os = "macos", windows))]
+pub(in crate::session) fn resolve_owned_change_store(
+    repo: &Path,
+    clone: &super::family_topology::CloneBindingGuard,
+    common: &Path,
+) -> Result<StoreResolution> {
+    if !crate::session::append_progress::consumer::selected() {
+        return Err(ShoreError::Message("owned_process_required".into()));
+    }
+    clone.validate(common)?;
+    let profile = DerivedAccessProfile::from_environment()
+        .map_err(|error| ShoreError::Message(error.to_string()))?;
+    resolve_store_before_profile_admission(repo, profile)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(in crate::session) fn resolve_owned_data_store(
+    repo: &Path,
+    clone: &super::family_topology::CloneBindingGuard,
+    common: &Path,
+) -> Result<StoreResolution> {
+    if !crate::session::append_progress::data_selected() {
+        return Err(ShoreError::Message("owned_process_required".into()));
+    }
+    clone.validate(common)?;
+    let profile = DerivedAccessProfile::from_environment()
+        .map_err(|error| ShoreError::Message(error.to_string()))?;
+    resolve_store_before_profile_admission(repo, profile)
+}
+
 fn resolve_store_with_derived_access_profile(
+    repo: impl AsRef<Path>,
+    derived_access_profile: DerivedAccessProfile,
+) -> Result<StoreResolution> {
+    let resolution = resolve_store_before_profile_admission(repo, derived_access_profile)?;
+    super::capabilities::refuse_progress_store(resolution.store_dir())?;
+    Ok(resolution)
+}
+
+fn resolve_store_before_profile_admission(
     repo: impl AsRef<Path>,
     derived_access_profile: DerivedAccessProfile,
 ) -> Result<StoreResolution> {

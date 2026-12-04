@@ -42,6 +42,7 @@ pub(in crate::session) fn admit_source_retirement(
     source: &Path,
     target: &Path,
 ) -> Result<SourceRetirementAdmission> {
+    super::capabilities::refuse_progress_store(source)?;
     let exists = source.try_exists().map_err(|error| {
         ShoreError::Message(format!(
             "could not inspect source store {}: {error}",
@@ -71,10 +72,13 @@ pub(in crate::session) fn admit_source_retirement(
     match StoreAuthorityLock::try_acquire(source)? {
         None => Ok(SourceRetirementAdmission::Busy),
         Some(lock) if lock.is_reentrant() => Ok(SourceRetirementAdmission::Busy),
-        Some(lock) => Ok(SourceRetirementAdmission::Admitted(SourceRetirementGuard {
-            _lock: lock,
-            canonical_source,
-        })),
+        Some(lock) => {
+            super::capabilities::refuse_progress_store(source)?;
+            Ok(SourceRetirementAdmission::Admitted(SourceRetirementGuard {
+                _lock: lock,
+                canonical_source,
+            }))
+        }
     }
 }
 

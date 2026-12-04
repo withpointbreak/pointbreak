@@ -219,6 +219,21 @@ impl CaptureOptions {
         })
     }
 
+    pub(super) fn validate_change_input(&self) -> Result<()> {
+        if !self.supersedes.is_empty() {
+            return Err(ShoreError::WorkflowInputInvalid {
+                reason: "Change capture cannot store proposal-borne supersedes authority"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn summary(&self) -> Option<&str> {
+        self.summary.as_deref()
+    }
+
     /// Capture the tree diff of a commit range instead of the `HEAD` ->
     /// working-tree diff. The working tree and untracked files are not read, and
     /// helper-path exclusion does not apply (a range capture is a faithful tree
@@ -426,11 +441,7 @@ pub(crate) fn capture_change_review_with_preappend(
     options: CaptureOptions,
     mut before_append: impl FnMut(&RevisionRefV1) -> Result<()>,
 ) -> Result<CaptureResult> {
-    if !options.supersedes.is_empty() {
-        return Err(ShoreError::WorkflowInputInvalid {
-            reason: "Change capture cannot store proposal-borne supersedes authority".to_owned(),
-        });
-    }
+    options.validate_change_input()?;
     capture_review_with_policy(
         options,
         CaptureWritePolicy::Change,
@@ -470,24 +481,17 @@ fn capture_review_with_policy(
     let worktree_root = write_store.worktree_root().to_path_buf();
     let store_dir = write_store.store_dir().to_path_buf();
     let storage = LocalStorage::new(&store_dir);
-    prepare_write_landing(&write_store, &storage)?;
+    // The checkpoint callback and artifact write precede the event append.
+    // Keep enrollment excluded until the complete ordinary capture returns.
+    let _authority = prepare_write_landing(&write_store, &storage)?;
 
-    let pathspecs = normalize_pathspecs(&options.pathspecs)?;
-    let PreparedCapture { files, fingerprint } =
-        prepare_capture_source(&worktree_root, &options, &pathspecs)?;
-    if files.is_empty() && !options.allow_empty {
-        return Err(ShoreError::Message(empty_capture_message(
-            &options.source,
-            &pathspecs,
-        )));
-    }
-    // Tally the diffstat from the files in hand, before they move into the
-    // snapshot, so a human capture readback needs no object-artifact re-read.
-    let diffstat = diffstat_from_files(&files);
-    let review_id = ReviewId::new(format!("{}:default", id_prefix::REVIEW));
+    let PreparedCaptureMaterial {
+        pathspecs,
+        fingerprint,
+        artifact,
+        diffstat,
+    } = prepare_capture_material(&worktree_root, &options)?;
     let journal_id = JournalId::new(format!("{}:default", id_prefix::JOURNAL));
-    let snapshot = DiffSnapshot::new(review_id, fingerprint.object_id.clone(), files);
-    let artifact = crate::session::object_artifact::build_object_artifact_v2(snapshot)?;
 
     let event_store = write_store.event_store()?;
     let mut recorder = CaptureRecorder::default();
@@ -526,19 +530,8 @@ fn capture_review_with_policy(
         subject,
         None,
     )?;
-    let payload = WorkObjectProposedPayload {
-        engagement_id: engagement_id.clone(),
-        work_object: WorkObjectProposal::Revision {
-            revision: Revision {
-                id: fingerprint.revision_id.clone(),
-                object_id: fingerprint.object_id.clone(),
-                git_provenance: Some(fingerprint.git_provenance()),
-            },
-            summary: options.summary.clone(),
-            object_artifact_content_hash: artifact.content_hash.clone(),
-            supersedes,
-        },
-    };
+    let payload =
+        capture_proposal_payload(&fingerprint, &artifact, &options, engagement_id.clone());
     let object_artifact_content_hash = artifact.content_hash.clone();
     let proposal_exists = preflight_capture_proposal(&validation_events, &payload)?;
     if let Some(before_append) = before_change_append.as_mut() {
@@ -690,6 +683,64 @@ fn auto_record_capture_ref_association(
     // Route through the recorder so the capture's write-count envelope counts the
     // auto-recorded ref event (created or existing) and its event type.
     recorder.record(event_store, event, write_policy)
+}
+
+/// Source-only capture material shared by ordinary and explicitly owned writers.
+/// Constructing it never resolves a store or publishes an event.
+pub(super) struct PreparedCaptureMaterial {
+    pub(super) pathspecs: Vec<String>,
+    pub(super) fingerprint: RevisionFingerprint,
+    pub(super) artifact: crate::session::object_artifact::ObjectArtifact,
+    pub(super) diffstat: CaptureDiffstat,
+}
+
+pub(super) fn prepare_capture_material(
+    worktree_root: &Path,
+    options: &CaptureOptions,
+) -> Result<PreparedCaptureMaterial> {
+    let pathspecs = normalize_pathspecs(&options.pathspecs)?;
+    let PreparedCapture { files, fingerprint } =
+        prepare_capture_source(worktree_root, options, &pathspecs)?;
+    if files.is_empty() && !options.allow_empty {
+        return Err(ShoreError::Message(empty_capture_message(
+            &options.source,
+            &pathspecs,
+        )));
+    }
+    // Tally the diffstat from the files in hand, before they move into the
+    // snapshot, so a human capture readback needs no object-artifact re-read.
+    let diffstat = diffstat_from_files(&files);
+    let review_id = ReviewId::new(format!("{}:default", id_prefix::REVIEW));
+    let snapshot = DiffSnapshot::new(review_id, fingerprint.object_id.clone(), files);
+    let artifact = crate::session::object_artifact::build_object_artifact_v2(snapshot)?;
+
+    Ok(PreparedCaptureMaterial {
+        pathspecs,
+        fingerprint,
+        artifact,
+        diffstat,
+    })
+}
+
+pub(super) fn capture_proposal_payload(
+    fingerprint: &RevisionFingerprint,
+    artifact: &crate::session::object_artifact::ObjectArtifact,
+    options: &CaptureOptions,
+    engagement_id: EngagementId,
+) -> WorkObjectProposedPayload {
+    WorkObjectProposedPayload {
+        engagement_id,
+        work_object: WorkObjectProposal::Revision {
+            revision: Revision {
+                id: fingerprint.revision_id.clone(),
+                object_id: fingerprint.object_id.clone(),
+                git_provenance: Some(fingerprint.git_provenance()),
+            },
+            summary: options.summary.clone(),
+            object_artifact_content_hash: artifact.content_hash.clone(),
+            supersedes: sorted_unique(options.supersedes.clone()),
+        },
+    }
 }
 
 /// The row inventory plus resolved identity an adapter hands to the shared tail.

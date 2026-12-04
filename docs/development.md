@@ -10,12 +10,45 @@ a change and how to interpret its result. Script-level ownership and side effect
 
 ## Start with the changed surface
 
+### Experimental enrolled-progress commands
+
+The six private `__owned-*-v1` argv entries require
+`--features experimental-enrolled-progress`. The feature is off by default,
+including ordinary release builds. Default binaries reject these names as
+unrecognized subcommands before reading their private requests. `--all-features`
+does opt in; do not distribute such a binary as a default release.
+
+The internal `__inspect-data-v1` transport remains available for ordinary
+Inspector in every build. With the feature off, it rejects any enrolled
+`selection` in its bootstrap before native ownership or repository access.
+
+This is an experimental-entry gate, not native qualification or public repository
+routing. Enrollment is irreversible through the public CLI and makes ordinary
+clients refuse the enrolled store. Use only explicitly assigned disposable roots
+after the applicable native readiness checks; never use an owner store.
+The corresponding `owned_*_entry` integration suites require this feature too.
+It does not change the platform restrictions on individual entries.
+
+The internal vendored SQLite dependency and its macOS/Windows private ABI remain
+in the default dependency closure; disabling the command feature does not restore
+unmodified upstream SQLite. Rust and C compiler caches are supported as trusted
+build tools. For kache, use Cargo's `rustc-wrapper = "kache"` with `HOST_CC="kache cc"`,
+`HOST_CXX="kache c++"` and `CC_KNOWN_WRAPPER_CUSTOM="kache"`. The native guard validates
+cc's resolved command, including arguments that cc stores separately for wrappers;
+it does not certify executable identity from a basename. Extra compiler arguments,
+external C/preprocessor flags and `SQLITE_*` environment overrides (including
+`SQLITE_HISTORY`) remain rejected when the build script runs. Feature, bundled-source, target, required-macro
+and C ABI checks are unchanged. `just sqlite-build-admission-test` exercises the
+actual build-script boundary with kache and rejected inputs, using this worktree's
+own target directory and retaining its logs.
+See `vendor/libsqlite3-sys/PATCH-NOTES.md` for the remaining native obligations.
+
 | Change surface | Minimum local gate | Add when applicable | Expected outcome |
 | --- | --- | --- | --- |
 | Rust library, CLI, or headless behavior | `just check` | Focused `just test-file <name>` or `just test -E '<filter>'` while iterating; `just test-full` when the change touches `src/bench_support/**`, `src/session/benchmark.rs`, `benches/store_foundation.rs`, or any `#[cfg(feature = "longitudinal-counting")]` counting site | Commit range, build, format, Clippy, and nextest suite pass |
 | Platform-conditional Rust code | `just check` | `just check-types` on relevant non-Linux hosts/CI | All workspace targets and feature-gated arms type-check |
 | Longitudinal evidence façade or contract | Focused longitudinal nextest filters, `just test-full`, `just longitudinal-contract`, and `just longitudinal-smoke` | Verify each completed native package with `just longitudinal-verify-package <root>`; native collection remains an explicit operator ledger | Contract hashes remain stable; receipt state/projection digests are derived from the in-memory fold of the listed events (no stored projection is read); disposable non-timing construction/pair/preflight/package mechanics pass; package verification is read-only and recursively hash-complete |
-| Derived-access product core or bundled SQLite closure | Focused service and SQLite cursor/locator/semantic tests, default and `--no-default-features` builds, `just check`, `just test-full`, and `just derived-access-tests` | `just store-foundation-qualification-smoke` when changing default routing, derived-store filesystem scope, or qualification integration; run `just derived-change-read <request>` on both native package hosts when changing Profile/Changes/Attention or `/api/v2/history` routing or its evidence contract, binding separate clean harness/product identities, a distinct explicit `POINTBREAK_QUALIFICATION_HOST_IDENTITY` per host lane, the exact control-test binary, and Change plus Timeline storage probes; `just package-archive-selftest`; native Windows focused open/close test when changing SQLite ownership or linkage | One product SQLite implementation serves qualification; strict and active Change and Timeline documents remain wire-equivalent under exact public fixture authority; V2 exact-source evidence embeds the frozen V1/v3 Change matrix and adds evaluator-v4 Timeline typed-error, request-bounded service-child counter, lifecycle/concurrent-trust, invalid-signature recovery, and bodyless-storage witnesses; bundled SQLite remains in the normal package closure; explicit host-lane authority is stable across network changes; explicit `off` records zero physical actions and creates no derived path |
+| Derived-access product core or bundled SQLite closure | Focused service and SQLite cursor/locator/semantic tests, default and `--no-default-features` builds, `just check`, `just test-full`, and `just derived-access-tests` | `just store-foundation-qualification-smoke` when changing default routing, derived-store filesystem scope, or qualification integration; run `just derived-change-read <request>` on both native package hosts when changing Profile/Changes/Attention or `/api/v2/history` routing or its evidence contract, binding separate clean harness/product identities, a distinct explicit `POINTBREAK_QUALIFICATION_HOST_IDENTITY` per host lane, the exact control-test binary, and Change plus Timeline storage probes; `just package-archive-selftest`; native Windows focused open/close test when changing SQLite ownership or linkage | One product SQLite implementation serves qualification; strict and active Change and Timeline documents remain wire-equivalent under exact public fixture authority; Legacy receipt V2 with evaluator v4/v5, and receipt V3 with evaluator v6, embed the frozen V1/v3 Change matrix and add Timeline typed-error, request-bounded service-child counter, lifecycle/concurrent-trust, invalid-signature recovery, and bodyless-storage witnesses; bundled SQLite remains in the normal package closure; explicit host-lane authority is stable across network changes; explicit `off` records zero physical actions and creates no derived path |
 | Developer-only LMDB proof surface | Focused closure/core/lifecycle tests plus `cargo bench --locked --features bench,lmdb-proof --bench store_foundation -- --lmdb-proof-open-close`, `--lmdb-smoke`, and `--lmdb-lifecycle-smoke` | Compile every `.github/binary-targets.json` target; run plain open/close and native dependency inspection on representative macOS, Linux glibc, Linux musl, and Windows hosts; run the lifecycle smoke natively on Windows for open-handle replacement, interrupted-copy cleanup, and reopen evidence | Exact reviewed sources compile and link statically; semantic and lifecycle smoke are non-timing, public-input-only, and disposable; online copy/restore/repair receipts and native allocation inventory are exact; no encryption, production routing, performance evaluation, or default-package/release inclusion |
 | Inspector `web/src` | `just check`, `just web-check`, `just web-verify` | `just web-test` while iterating; `just web-build` when intentionally refreshing the bundle | Rust gate passes, front-end lint/types/tests pass, and committed `assets/app.js` matches source |
 | VS Code extension | `just check`, `just extension-check` | `just extension-package` when packaging, binary selection, or extension delivery changes | Rust and extension checks pass; optional host VSIX contains the intended binary |
@@ -73,8 +106,11 @@ recovery, capability-reporting, and final projection boundaries. The capacity ge
 exact-subset same-root resume in bounded superblocks and repeats that exhaustive proof inside each stage's
 authority lock before its first mutation.
 
-Timeline qualification is carried only by `pointbreak.qualification-derived-change-read-receipt.v2`, which
-embeds the complete V1 Change receipt and selects evaluator v4. Its six Timeline suites use the Inspector
+Timeline evidence has explicit coexisting versions: legacy receipt V2 selects evaluator v4/v5; request/receipt
+V3 selects evaluator v6 and typed Timeline row V2 with the counted pre-hydration safety boundary. Both embed
+the complete V1 Change receipt. Legacy V1 barriers still require zero total pre-pin opens; V2 barriers require
+completed fixed-owner safety probes, zero other opens and a separately counted same-child setup receipt.
+No legacy raw receipt or summary is promoted into the new contract. The six Timeline suites use the Inspector
 service child for both semantics and request-local counters; direct library counters remain V1 Change
 characterization and are not substituted for `/api/v2/history` process evidence. A typed-failure fixture may
 mark only its unavailable continuation-token storage sentinel absent. Do not invent a replacement token or
@@ -229,3 +265,131 @@ directory.
 
 See `scripts/README.md` for script inventory, mutation boundaries, and script-specific failure
 classes.
+
+### Private append-progress native gate
+
+Changes under `src/session/append_progress/` also require
+`just test-append-progress-native <reviewed-config.json>` on macOS/APFS and Windows/NTFS.
+The gate enumerates all applicable cases in `scripts/append-progress-cases.json`, checks
+compiled names and ignore flags, and requires an exact passing JUnit result for every case.
+It runs 53 cases on macOS (including the five S20 predecessor scenarios) and 52 on Windows.
+The auxiliary child entry is invoked only by its parent, with exact assignment/name/mode evidence.
+Windows native cases require the normal nonadmin owner console and the checked external ACL helper.
+The three pure cases remain ordinary tests; macOS additionally retains 49 ordinary native cases.
+
+This gate consumes already-built binaries and fresh, explicitly assigned fixtures; it never builds,
+retries, adopts an existing root, or cleans up retained evidence. Prepare the reviewed configuration
+and native parent before invoking it; see the script contract in `scripts/README.md`.
+Missing setup is a failure. For these changes, `just check` alone is incomplete: require both native
+host receipts plus the full macOS default gate. Windows native receipts do not imply a full Windows
+default-suite pass, public enrollment qualification, or Inspector validation.
+
+The operator-owned `owned_enrollment_binary_roundtrip` test in
+`tests/owned_enrollment_entry.rs` is explicitly ignored. Running it requires review of the
+exact source and caller, native readiness, and fresh absolute root and key directories
+assigned and retained by the operator through `POINTBREAK_NATIVE_ENTRY_ROOT` and
+`POINTBREAK_NATIVE_ENTRY_KEYS`. Its ordinary refusal control,
+`private_bootstrap_refuses_before_key_or_root_access`, remains selected. Neither the default
+suite nor `just test-full` runs the ignored roundtrip; passing either suite does not establish
+native enrollment qualification.
+
+### Private Change creation and capture
+
+On macOS and Windows, the `__owned-change-v1 <enrollment-request-hex> <mode> change create ...`
+entry selects a disposable whole-command owner before the real CLI parser and signing
+handler. Use `enroll-empty` to enroll and `resume` to retry. Two diagnostic modes exit 79
+after the SQLite owner finishes. `resume-cut-after-intent` stops after the next new durable
+intent, before its event file is published. `resume-cut-after-presence` stops after proof
+of publication, before settlement. Both use an explicitly assigned disposable clone-local
+repository. Retry with the same request and operation ID. Once the ledger proves absence,
+the same signed event gets a fresh physical attempt. A receipt or proof of presence retains
+the publishing attempt ID.
+
+After initial capture, explicitly rebuild the enrolled projection and request
+`{"review_cursor":{"changeId":"…","revisionId":"…"}}` through `__owned-data-v1`.
+Pass the returned `reviewCursor.token` to the private `change capture` handler with
+`--cursor <token> --advance replace`, a fresh operation ID and the signing key.
+This replaces one exact current Revision in the same Change with a newly proposed Revision.
+A retry requires the original source, options, operation ID and signer. The frozen plan
+binds its three signed events to the progress position at admission. An intervening
+writer prevents an incomplete replacement from continuing. If membership was recorded before
+the interruption, the successor and each predecessor with a missing supersession remain current.
+Rebuild to inspect those Revisions and the relations that were recorded. A finished replacement can
+be retried after later writes have settled. Rebuild explicitly to read the new current
+Revision. Existing observations remain addressable on their original Revision.
+
+On macOS and Windows, use the same exact current cursor with `--advance parallel` to add a new current
+Revision to the Change. The signed plan contains a proposal and a membership assertion.
+An interrupted retry must use the original intent and source. After explicit recovery,
+Inspector offers each current Revision with its own captured artifact and review evidence.
+
+On macOS and Windows, consolidate current Revisions with `--advance replace`. The cursor selects the
+first predecessor. Name each additional predecessor with `--predecessor <revision-id>` and
+its matching `--predecessor-artifact-hash <hash>`. The signed plan binds the exact predecessor
+set and records one supersession per distinct predecessor in canonical order. Retry with
+the same cursor, operation and captured content. After recovery, only the named predecessors
+have been superseded. Their review evidence stays on the original exact Revisions.
+
+On macOS and Windows, the same private entry in `resume` mode admits `observation add` with
+a captured `--review-cursor`, `--track`, `--title` and explicit `--sign-key`.
+This slice supports Revision-level observations with inline or absent bodies.
+The first write verifies the cursor and reads the selected proposal by its exact key.
+Retry with the original cursor, signing key and inputs. The retained signed event and
+admission let an interrupted append settle even while ordinary reads are stale.
+The completed duplicate reports the existing observation. Explicit recovery makes
+the observation visible on its original Revision in Inspector. On NTFS the writer retains
+the operations directory and flushes the signed plan, its directory and the enrolled store
+before settlement. A competing handle that denies the required write access refuses retry.
+
+The private stderr `private-change-ack:` diagnostic reports the actual authority outcome,
+append settlement and derived availability. The public Change operation receipt is unchanged.
+No derived token is emitted by this consumer; strict readers, legacy coordinators and
+administrative routes refuse an enrolled or partially enrolled root.
+
+`tests/owned_change_entry.rs` is ignored by ordinary test runs and requires an assigned,
+empty retained parent in `POINTBREAK_CONSUMER_FIXTURE`, exact source/caller review and the
+approved macOS diagnostic readiness. Its two profile cases exercise real parsing/signing,
+original-plan retry, interruption/settlement, absent projection, off mode and strict refusal.
+These controls do not replace default/full-suite, Windows, Inspector or final qualification.
+
+The private `resume-step-events` mode uses the same whole-process owner and real
+create or capture handler. After each record releases its complete event admission,
+it emits `private-change-step:` on stderr and waits at most 30 seconds for one newline
+on stdin. The actual batch remains alive; an error marks the command stopped before its
+step. This explicit diagnostic never grants ownership to an embedding host.
+`tests/support/c5_owned_batch.rs` specifies separately owned same-clone A1/B1/A2/A3
+publication, original-plan retry, and gap refusal with error-path cleanup. Its interleaving
+case requires `longitudinal-counting`; counter context labels are test fixtures, not
+qualification execution identities. Run these ignored native controls only after exact
+source/caller review and separately admitted dependency, target and capacity readiness.
+
+### Experimental repository-backed capture on Windows
+
+The private Windows Change entry supports initial capture, single-predecessor replacement, intentional parallel capture and multi-predecessor consolidation
+on a disposable, clone-local Git repository on fixed local NTFS. Pass the worktree root as the repository. Provision
+the empty store at the resolved Git common
+directory's `pointbreak` child with the enrolled store's protected owner DACL. The
+command uses the existing owned-process, authority-lock, enrollment and append path.
+The experimental Inspector data process uses the existing clone lock to read the same
+physical repository. On a newly captured store, an ordinary current read returns a
+retryable projection error. The operator can use Inspector’s recovery action to build
+and publish the projection. The Windows current-read test checks the captured Revision
+and artifact through the rendered Current Revision control after reload. The focused replacement
+test stops after B's first presence proof, retries the original plan, then opens both exact
+Revision views. It checks that B is the sole current Revision and A retains its signed observation.
+The parallel case opens both rendered current choices and checks that only A shows the original observation.
+The consolidation case interrupts C between supersessions. Inspector must offer only C as current,
+and A and B must each show the observation signed for that exact predecessor.
+
+* Acquire the stable lock in the physical Git common directory. Retain the ancestry,
+  common directory, lock, worktree and store handles. Validate volume and file IDs,
+  object kinds and the absence of reparse points. Re-resolve repository controls under
+  that admission before each signed event. Contention refuses before publication.
+* Flush the exact signed plan and captured object through writable handles. Flush each
+  parent directory back to the admitted store and the store entry's Git common
+  directory. Recheck the names against the retained handle identities. A failed flush
+  or a changed object stops publication and preserves the original retry inputs.
+* The focused test interrupts after durable presence, starts a fresh process, and checks
+  the same signed bytes and original attempt through completion and duplicate retry.
+  The durability boundary is process termination with NTFS and the operating system
+  still running. Run the test in the non-elevated repository owner's console.

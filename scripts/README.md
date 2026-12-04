@@ -20,6 +20,23 @@ help, or an owning workflow says to do so.
 - A self-test proves local mechanics. It does not prove that a public release or remote endpoint
   exists.
 
+## SQLite build admission
+
+`just sqlite-build-admission-test` runs `sqlite-build-admission.selftest.py` with
+installed Cargo, Rust and kache on a supported native host. It builds only the
+vendored libsqlite3-sys package through Cargo with wrapped C compilation and
+rejected configuration/argument inputs. Negative probes change the cc-tracked
+`HOST_CC` spelling with trailing whitespace (which cc trims) to require ordinary
+build-script invalidation. The test does not bypass kache's build-script launcher
+or manufacture Cargo feature/target environment values. The arbitrary `SQLITE_*`
+enumeration test establishes rejection on fresh execution, not automatic cache
+invalidation for every previously absent environment variable.
+It retains stdout, stderr, probe outputs and `result.json` in the current
+worktree's `target/sqlite-build-admission/` directory. It does not clean caches,
+share targets, access stores or qualify native ownership. A failure means either
+Cargo/tool setup failed or a specific positive/negative admission contract broke;
+inspect the named retained logs. Run `just check` separately for the root Rust gate.
+
 ## Acquisition and installer contracts
 
 | Script | Preferred entrypoint | Mutates | Expected result | Failure usually means |
@@ -147,3 +164,64 @@ Use the error output first, then classify the failure before changing anything:
   release, installer, or evidence contract.
 - Keep public installer paths stable. Prefer documentation over directory churn until a capability
   has a proven independent boundary and all external callers can migrate safely.
+
+### append-progress native gate
+
+`append-progress-native.py` (macOS, Python 3.11+) and `append-progress-native.ps1`
+(Windows PowerShell 5.1, normal nonadmin owner console) own the finite private native gate.
+Invoke through `just test-append-progress-native <config.json>` after building and reviewing the
+exact source and executable receipts. `append-progress-fixture-acl.ps1` is the Windows outer-root
+preparer and independent descriptor oracle; it never sets ACLs on product-created children.
+
+Run `python3 scripts/append-progress-native.selftest.py` for the offline selection contract.
+It executes the production PowerShell inventory-loading and selection statements as well as the
+membership refusal controls, without acquiring a native owner or creating fixtures. On Windows it
+uses the original Windows PowerShell executable by default; elsewhere it uses `pwsh` when present.
+`POINTBREAK_SELFTEST_POWERSHELL` may select an explicit executable for this selftest only.
+The inventory is a top-level JSON array and uses direct assignment: wrapping `ReadJson` in `@(...)`
+nests that array under Windows PowerShell 5.1. The other JSON inputs are top-level objects.
+
+The reviewed `append-progress-gate-v1` configuration supplies `host`, absolute `source`, fresh
+`evidence`, `nextest`, `cargo_metadata`, `binaries_metadata`, `nextest_config`, `junit`,
+`source_manifest`, `fixture_manifest`, `environment`, and a `pins` map of absolute paths to SHA256.
+Bind the source manifest, all executable/metadata/config inputs and native helper/binding files.
+The source manifest lists each source member's `path` and `sha256`. Configure nextest JUnit output
+with successful and failed output retained; `junit` is its resolved output path. The gate moves each
+report into a new per-case directory and rejects missing, stale, repeated or nonpassing results.
+
+The `append-progress-fixtures-v1` manifest supplies `host`, a fresh `append-gate-*` run, canonical
+private `parent`, and complete `allocations` (`version: 1`, `run`, exact `case`, `ordinal`, `root`).
+Root names are `<run>-<case-id>-<two-digit-ordinal>`; counts come from the maintained case inventory.
+Prepare only the empty private parent; every assigned root must be absent. macOS requires mode0700.
+Windows uses a fresh `C:\append-gate-*` parent and a hash-bound ACL binding containing
+`fixture_parent`, `fixture_parent_file_id`, `volume_root_file_id`, `fsutil_sha256`, `cmd_sha256`.
+The environment binds `POINTBREAK_ENROLLMENT_ACL_SCRIPT`, `POINTBREAK_ENROLLMENT_ACL_SHA256`,
+`POINTBREAK_ENROLLMENT_ACL_BINDING`, `POINTBREAK_ENROLLMENT_ACL_BINDING_SHA256`, and
+`POINTBREAK_APPEND_POWERSHELL_SHA256`. macOS S20 instead binds the source-admitted
+`POINTBREAK_ENROLLMENT_PREDECESSOR` and original `POINTBREAK_ENROLLMENT_GIT`, each with its
+`_SHA256` variable. Record original tool paths, host ownership/capacity and source/binary identity
+before execution. SSH may stage/build/collect Windows evidence; it cannot execute this native gate.
+
+Failures stop the attempt and preserve output and fixtures. Inspect the first failure before any
+new attempt under the campaign's finite budget. Ordinary macOS fixture roots are also retained;
+no automatic deletion is authorized by these scripts. No Linux native success is claimed.
+
+The ignored Windows repository current-read test calls Windows PowerShell 5.1 with
+`windows-current-inspector.ps1`. The driver records the pre-recovery HTTP response,
+clicks the recovery action in a fresh Edge profile, and checks the visible current
+Revision against the signed capture. The assigned fixture holds the response bodies,
+Inspector screenshot and exact Revision result. The separate `-BrowserProbe` mode
+checks Edge against a blank page during launcher preparation.
+
+The focused Windows replacement and parallel cases interrupt the first B append, retry the original signed
+operation and check both Revision views after explicit recovery. Parallel capture must render two current
+choices with the original signed observation visible only on A. Each evidence directory contains
+the ledger snapshots, exact A and B responses and screenshots. The launcher binds the ignored
+fixture signer from the same feature-enabled libtest through `POINTBREAK_CONSUMER_LIBTEST`.
+The consolidation case signs separate observations on A and B, resumes C between its two
+supersession events, and opens C and both historical exact views at one recovered stamp.
+
+The Windows signed observation case uses the product's `observation add` command with
+a separate reviewer key. It interrupts the append to A, retries it, and replaces A with B.
+The `ObservationAdd` control checks both exact Revision views after recovery. The retained
+ledger records the reviewer's original append attempt.

@@ -292,8 +292,12 @@ class GenerationAttempt {
     if (!this.signal.aborted) this.controller.abort(reason);
   }
 
-  dispose(): void {
+  finishStaging(): void {
     clearTimeout(this.timer);
+  }
+
+  dispose(): void {
+    this.finishStaging();
     if (activeGenerationAttempt === this) activeGenerationAttempt = null;
   }
 }
@@ -443,6 +447,7 @@ export async function bootstrapChangeInspector(
   let access: ChangeInspectorAccess = "derived";
   let fallbackValidated = false;
   let recoveryStatus: ChangeRecoveryStatus | null = null;
+  let lastRefreshedRebuild: string | null = null;
   let recoveryError: string | null = null;
   let recoveryPending: "fallback" | "derived" | "retry" | "cancel" | null =
     null;
@@ -496,10 +501,25 @@ export async function bootstrapChangeInspector(
       decoded.servingCurrent &&
       (recoveryStatus?.servingCurrent !== true ||
         recoveryStatus.rebuildInFlight);
+    // The last completed job and the job currently running have separate
+    // identities. A subsequent read can already own this child.
+    const child = decoded.child;
+    const completedRebuild =
+      child?.lastCompletedKind === "rebuild" &&
+      child.lastCompletedOutcome === "succeeded" &&
+      child.lastCompletedRequestId !== null &&
+      !decoded.rebuildInFlight &&
+      (child.state === "completed" ||
+        (child.state === "running" &&
+          child.operation !== null &&
+          child.lastCompletedOperation !== null &&
+          child.operation > child.lastCompletedOperation)) &&
+      child.lastCompletedRequestId !== lastRefreshedRebuild;
+    if (completedRebuild) lastRefreshedRebuild = child.lastCompletedRequestId;
     recoveryStatus = decoded;
     recoveryError = null;
     renderRecovery();
-    if (becameCurrent) reloadSelectedAccess();
+    if (becameCurrent || completedRebuild) reloadSelectedAccess();
   };
   const refreshRecoveryStatus = async (): Promise<void> => {
     // This observation replaces any queued rebuild poll, including when the
@@ -566,7 +586,12 @@ export async function bootstrapChangeInspector(
           renderRecovery();
           if (recoveryTimer !== null) clearTimeout(recoveryTimer);
           recoveryTimer =
-            recoveryPending === null && recoveryStatus?.rebuildInFlight
+            recoveryPending === null &&
+            (recoveryStatus?.rebuildInFlight ||
+              recoveryStatus?.child?.observationPending ||
+              ["starting", "initializing", "running"].includes(
+                recoveryStatus?.child?.state ?? "",
+              ))
               ? setTimeout(() => void refreshRecoveryStatus(), 750)
               : null;
         }
@@ -1152,7 +1177,9 @@ export async function bootstrapChangeInspector(
         postflight,
         history,
       );
-      generationAttempt?.dispose();
+      // The exact reading has its own deadline. Keep ownership through its
+      // postflight, including recovery before the first published generation.
+      generationAttempt?.finishStaging();
       const hasExactReading =
         route.kind !== "lens" &&
         route.kind !== "timeline" &&
@@ -1766,6 +1793,9 @@ export async function bootstrapChangeInspector(
       }
       if (
         activeGenerationAttempt !== null ||
+        recoveryPending === "retry" ||
+        (recoveryStatus?.child !== undefined &&
+          recoveryStatus.rebuildInFlight) ||
         generationNeedsRetry ||
         pendingAuthorityTraversal?.epoch === requestEpoch
       ) {
