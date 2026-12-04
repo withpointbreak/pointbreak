@@ -1219,6 +1219,11 @@ pub(in crate::session::append_progress) fn validate_capture_prefix(
     let supported = kinds.next() == Some(WorkObjectProposed)
         && kinds.next() == Some(ChangeMembershipAsserted)
         && kinds.all(|kind| kind == ChangeRevisionRelationAsserted);
+    #[cfg(target_os = "macos")]
+    let supported = supported
+        || matches!(events, [event] if
+        event.event_type == crate::session::event::EventType::ReviewObservationRecorded
+        && operation == super::super::consumer::observation_operation_id(&event.idempotency_key));
     if !supported || !hash64(&anchor.prefix) {
         return Err(fail("invalid capture advance plan boundary"));
     }

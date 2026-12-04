@@ -397,3 +397,6 @@ fn completed_retry_distinguishes_later_work_from_pending_work() {
 
 #[path = "enrolled_consolidation.rs"]
 mod consolidation;
+
+#[path = "enrolled_observation.rs"]
+mod observation;

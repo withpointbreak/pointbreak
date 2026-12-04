@@ -94,11 +94,11 @@ impl Drop for OwnedChangeCommand {
     }
 }
 
-/// Select one private Change create/capture command before parsing, tracing or workers.
+/// Select one private repository mutation before parsing, tracing or workers.
 ///
 /// # Safety
 /// The caller owns the entire disposable process and must run only the audited
-/// Change create/capture parser/handler while this value lives. No embedding host,
+/// Change create/capture or macOS observation add handler while this value lives. No embedding host,
 /// sibling operation or background worker may need continued execution. The
 /// terminal callback must exit immediately without unwinding. Arguments or
 /// environment alone never grant this authority.
@@ -204,6 +204,14 @@ pub(in crate::session) struct CaptureAnchor {
     pub prefix: String,
 }
 
+#[cfg(target_os = "macos")]
+pub(in crate::session) fn observation_operation_id(event_key: &str) -> String {
+    format!(
+        "observation-operation:{}",
+        sha256_bytes_hex(event_key.as_bytes())
+    )
+}
+
 /// Read before opening any mutation/clone guard. Returned values contain no
 /// native owner; the new authority admission must validate the detached anchor.
 #[cfg(any(target_os = "macos", windows))]
@@ -212,6 +220,16 @@ pub(in crate::session) fn capture_anchor(
     actor: &str,
     cursor: &str,
 ) -> Result<CaptureAnchor> {
+    with_cursor_admission(repo, actor, cursor, |_, anchor| Ok(anchor))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(in crate::session) fn with_cursor_admission<T>(
+    repo: &Path,
+    actor: &str,
+    cursor: &str,
+    selected: impl FnOnce(&super::ReadContext, CaptureAnchor) -> Result<T>,
+) -> Result<T> {
     let decoded = crate::session::ReviewCursorV1::decode_token(cursor)?;
     let request = COMMAND
         .with(|slot| slot.borrow().as_ref().map(|s| s.request.clone()))
@@ -228,7 +246,7 @@ pub(in crate::session) fn capture_anchor(
             Some(&decoded.revision.revision_id),
             Some(cursor),
         )?;
-        Ok(anchor)
+        selected(&context, anchor)
     })
 }
 
