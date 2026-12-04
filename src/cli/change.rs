@@ -757,11 +757,15 @@ fn run_change_capture_mode(
             artifact_hash,
         )?);
     }
-    #[cfg(any(target_os = "macos", windows))]
     if owned {
-        let receipt = pointbreak::session::capture_owned_change_revision(operation)?;
-        common::surface_best_effort_skip(&skip, stderr);
-        return write(&args.format_args, stdout, &receipt);
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let receipt = pointbreak::session::capture_owned_change_revision(operation)?;
+            common::surface_best_effort_skip(&skip, stderr);
+            return write(&args.format_args, stdout, &receipt);
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        return Err("enrolled Change capture is unavailable on this platform".into());
     }
     let receipt = capture_change_revision(operation)?;
     common::surface_best_effort_skip(&skip, stderr);

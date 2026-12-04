@@ -606,9 +606,6 @@ impl Supervisor {
             });
         // Cached data status is an observation, never fresh authority.
         doc["servingCurrent"] = false.into();
-        if doc["availability"] == "current" {
-            doc["availability"] = "unavailable".into();
-        }
         doc["child"] = serde_json::json!({"epoch":state.epoch,"operation":state.active,"requestId":state.active_request,"lastCompletedRequestId":state.last_request,"lastCompletedKind":state.last_kind,"lastCompletedOutcome":state.last_outcome,
             "observationOnly":true,"observationPending":state.status_pending,
             "observedAtUnixMilliseconds":state.observed_at.and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_millis() as u64),
@@ -1116,7 +1113,7 @@ mod tests {
         }
     }
     #[test]
-    fn status_is_detached_and_never_reports_cached_currentness() {
+    fn detached_status_preserves_observed_availability_until_the_child_fails() {
         let supervisor = Supervisor {
             repo: PathBuf::from("/not-opened"),
             selection: None,
@@ -1131,6 +1128,12 @@ mod tests {
         let cached = supervisor.status();
         let value: serde_json::Value = serde_json::from_slice(&cached.body).unwrap();
         assert_eq!(value["servingCurrent"], false);
+        assert_eq!(value["availability"], "current");
+
+        fail(&supervisor.state, 0, "child stopped".into());
+        let failed = supervisor.status();
+        let value: serde_json::Value = serde_json::from_slice(&failed.body).unwrap();
         assert_eq!(value["availability"], "unavailable");
+        assert_eq!(value["servingCurrent"], false);
     }
 }

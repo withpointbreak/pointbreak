@@ -2211,8 +2211,8 @@ dependencies = [
  "tracing-subscriber",
  "two-face",
  "unicode-width",
- "zstd",
  "windows-sys",
+ "zstd",
 ]
 
 [[package]]

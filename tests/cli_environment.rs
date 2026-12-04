@@ -57,12 +57,12 @@ fn default_inspector_child_refuses_enrollment_before_repository_access() {
 
     let scratch = tempfile::tempdir().unwrap();
     let repository = scratch.path().join("uncreated-store");
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let selection = serde_json::json!({
         "requestId": "1".repeat(64),
         "enrollmentActor": "actor:consumer-test",
     });
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let selection = serde_json::json!({});
     let request = serde_json::json!({
         "kind": "start",
@@ -82,9 +82,10 @@ fn default_inspector_child_refuses_enrollment_before_repository_access() {
     drop(input);
     let result = child.wait_with_output().unwrap();
     assert_eq!(result.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
-        String::from_utf8_lossy(&result.stderr)
-            .contains("enrolled Inspector requires the experimental-enrolled-progress feature")
+        stderr.contains("enrolled Inspector requires the experimental-enrolled-progress feature"),
+        "{stderr}"
     );
     assert!(result.stdout.is_empty());
     assert!(
