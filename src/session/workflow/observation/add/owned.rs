@@ -155,8 +155,12 @@ pub(super) fn record(options: ObservationAddOptions) -> Result<ObservationAddRes
             let file =
                 crate::session::store::authority_lock::open_identity_path(&path, false, false)?;
             let plan: Plan = serde_json::from_reader(file)?;
+            if plan.cursor != token {
+                return Err(invalid(
+                    "retained observation admission or signer differs: retry the original cursor or verify the exact Revision and use a new idempotency key",
+                ));
+            }
             if plan.schema != SCHEMA
-                || plan.cursor != token
                 || verify_ed25519_strict(
                     signer.signer_id(),
                     &message(token, &plan.anchor, &plan.event)?,

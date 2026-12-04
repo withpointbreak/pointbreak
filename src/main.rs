@@ -363,7 +363,13 @@ fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     let mode = arguments[1].to_str();
     if !matches!(
         mode,
-        Some("enroll-empty" | "resume" | "resume-cut-after-presence" | "resume-step-events")
+        Some(
+            "enroll-empty"
+                | "resume"
+                | "resume-cut-after-presence"
+                | "resume-cut-after-intent"
+                | "resume-step-events"
+        )
     ) {
         return ExitCode::from(2);
     }
@@ -379,7 +385,12 @@ fn private_change_command(arguments: Vec<std::ffi::OsString>) -> ExitCode {
         )
     };
     match owner {
-        Ok(_owner) => cli::run_owned_change(arguments.into_iter().skip(2).collect()),
+        Ok(owner) => {
+            if mode == Some("resume-cut-after-intent") {
+                owner.cut_after_next_intent();
+            }
+            cli::run_owned_change(arguments.into_iter().skip(2).collect())
+        }
         Err(error) => {
             eprintln!("{error}");
             ExitCode::from(2)

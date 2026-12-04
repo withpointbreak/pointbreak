@@ -57,6 +57,111 @@ fn advance_with_summary(
     ]
 }
 
+#[test]
+#[ignore = "requires an assigned empty disposable macOS APFS repository"]
+fn identical_retry_after_unpublished_intent() {
+    let case = assigned_parent().join("subject");
+    let (repo, home, key) = fixture(&case, PROFILE);
+    let store = repo.join(".git/pointbreak");
+    let run = |mode, cmd: &[String]| invoke(&home, PROFILE, &owned(mode, cmd));
+    let cut = |mode, cmd: &[String], label| {
+        let stopped = run(mode, cmd);
+        assert_eq!(stopped.status.code(), Some(79), "{stopped:?}");
+        capture_ledger_snapshot(&store, &case, label)
+    };
+    let check_spent = |pending: &Value, settled: &Value| {
+        assert_eq!(pending["phase"], "INTENT");
+        let obligation = &pending["obligation"];
+        let receipt = &settled["receipts"][obligation["key"].as_str().unwrap()];
+        assert_eq!(receipt["storedSha256"], obligation["expectedSha256"]);
+        assert_eq!(receipt["storedLength"], obligation["expectedLength"]);
+        assert_eq!(receipt["sequence"], obligation["nextHead"]);
+        assert_ne!(receipt["originalAttempt"], obligation["attemptId"]);
+    };
+
+    let initial = capture_args(&repo, &key, "original-a", &"71".repeat(32));
+    let start = files(&store.join("events"));
+    let first = cut("resume-cut-after-intent", &initial, "initial-first");
+    let plans = files(&store.join("operations"));
+    let second = cut("resume-cut-after-intent", &initial, "initial-second");
+    assert_ne!(
+        first["obligation"]["attemptId"],
+        second["obligation"]["attemptId"]
+    );
+    assert_eq!(files(&store.join("events")), start);
+    let a = success(&run("resume", &initial));
+    let settled = capture_ledger_snapshot(&store, &case, "initial-settled");
+    check_spent(&first, &settled);
+    check_spent(&second, &settled);
+    assert_eq!(files(&store.join("operations")), plans);
+    let cursor = read_cursor(&home, &repo, &a);
+
+    let observation: Vec<String> = [
+        "observation",
+        "add",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--review-cursor",
+        &cursor,
+        "--track",
+        "agent:review",
+        "--title",
+        "Verify checksum",
+        "--sign-key",
+        key.to_str().unwrap(),
+        "--idempotency-key",
+        "observation-on-a",
+        "--format",
+        "json",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let pending = cut("resume-cut-after-intent", &observation, "observation-cut");
+    let original_plan = files(&store.join("operations"));
+    let output = run("resume", &observation);
+    let obs = success(&output);
+    assert_eq!(obs["revisionId"], a["revision"]["revisionId"]);
+    let settled = capture_ledger_snapshot(&store, &case, "observation-settled");
+    check_spent(&pending, &settled);
+    let duplicate = run("resume", &observation);
+    assert_eq!(success(&duplicate)["eventsExisting"], 1);
+    assert_eq!(ack(&output)["attemptId"], ack(&duplicate)["attemptId"]);
+    assert_eq!(files(&store.join("operations")), original_plan);
+
+    let cursor = read_cursor(&home, &repo, &a);
+    std::fs::write(repo.join("actual.txt"), NEW_LINE).unwrap();
+    let cmd = advance_args(&repo, &key, "replace-a", &cursor, "replace");
+    cut("resume-cut-after-presence", &cmd, "proposal-present");
+    let plans = files(&store.join("operations"));
+    let pending = cut("resume-cut-after-intent", &cmd, "membership-cut");
+    let present = cut("resume-cut-after-presence", &cmd, "membership-present");
+    assert_eq!(pending["obligation"]["key"], present["obligation"]["key"]);
+    let relation = cut("resume-cut-after-intent", &cmd, "relation-cut");
+    let b = success(&run("resume", &cmd));
+    assert_eq!(b["complete"], true);
+    assert_ne!(b["revision"]["revisionId"], a["revision"]["revisionId"]);
+    let settled = capture_ledger_snapshot(&store, &case, "advance-settled");
+    check_spent(&pending, &settled);
+    check_spent(&relation, &settled);
+    let events = files(&store.join("events"));
+    let again = success(&run("resume", &cmd));
+    for (first, duplicate) in b["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(again["events"].as_array().unwrap())
+    {
+        assert_eq!(duplicate["outcome"], "existing");
+        assert_eq!(
+            duplicate["appendAcknowledgement"]["attemptId"],
+            first["appendAcknowledgement"]["attemptId"]
+        );
+    }
+    assert_eq!(files(&store.join("events")), events);
+    assert_eq!(files(&store.join("operations")), plans);
+}
+
 fn capture_a(repo: &Path, key: &Path, home: &Path) -> Value {
     success(&invoke(
         home,
@@ -297,6 +402,98 @@ fn intervening_writer_invalidates_incomplete_replacement() {
 #[ignore = "requires an assigned empty macOS fixture"]
 fn intervening_writer_invalidates_incomplete_parallel_capture() {
     intervening_writer("parallel");
+}
+
+#[test]
+#[ignore = "requires an assigned empty macOS fixture"]
+fn intervening_writer_preserves_published_membership_and_relations() {
+    let parent = assigned_parent();
+    for consolidate in [false, true] {
+        let case = parent.join(if consolidate {
+            "between-relations"
+        } else {
+            "after-membership"
+        });
+        let (repo, home, key) = fixture(&case, PROFILE);
+        let store = repo.join(".git/pointbreak");
+        let a = capture_a(&repo, &key, &home);
+        let source = repo.join("actual.txt");
+        let mut cursor = read_cursor(&home, &repo, &a);
+        let b = if consolidate {
+            std::fs::write(&source, "parallel predecessor B\n").unwrap();
+            let parallel = advance_args(&repo, &key, "peer", &cursor, "parallel");
+            let b = success(&invoke(&home, PROFILE, &owned("resume", &parallel)));
+            cursor = read_cursor(&home, &repo, &a);
+            Some(b)
+        } else {
+            None
+        };
+        let mut replace = advance_args(&repo, &key, "successor", &cursor, "replace");
+        if let Some(b) = &b {
+            replace.extend([
+                "--predecessor".into(),
+                b["revision"]["revisionId"].as_str().unwrap().into(),
+                "--predecessor-artifact-hash".into(),
+                b["revision"]["objectArtifactContentHash"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+            ]);
+        }
+        std::fs::write(&source, NEW_LINE).unwrap();
+        let mut writer = SteppedCapture::start(&case, &home, PROFILE, &replace);
+        let applied = if consolidate { 3 } else { 2 };
+        for i in 1..=applied {
+            writer.step(i, false);
+            if i < applied {
+                writer.proceed();
+            }
+        }
+        let plan = files(&store.join("operations"))
+            .values()
+            .map(|bytes| serde_json::from_slice::<Value>(bytes).unwrap())
+            .find(|plan| plan["plan"]["operationId"] == "change-operation:successor")
+            .unwrap();
+        let events = plan["plan"]["events"].as_array().unwrap();
+        assert_eq!(events.len(), applied + 1);
+        let edge = &events.last().unwrap()["payload"];
+        let successor = edge["successor"]["revisionId"].as_str().unwrap();
+        let predecessor = edge["predecessor"]["revisionId"].as_str().unwrap();
+
+        // An unrelated Change declaration advances the same ledger between records.
+        let other = args(&repo, &key, "other-change", &"74".repeat(32));
+        success(&invoke(&home, PROFILE, &owned("resume", &other)));
+        let stable = files(&store.join("events"));
+        writer.proceed();
+        writer.step(applied, true);
+        writer.proceed();
+        let stopped = writer.finish(&case);
+        assert!(
+            !stopped.status.success()
+                && String::from_utf8_lossy(&stopped.stderr).contains("boundary changed")
+        );
+        let retry = invoke(&home, PROFILE, &owned("resume", &replace));
+        assert!(
+            !retry.status.success()
+                && String::from_utf8_lossy(&retry.stderr).contains("boundary changed")
+        );
+        assert_eq!(files(&store.join("events")), stable);
+        success(&invoke_data(&home, data_request(&repo, "rebuild")));
+        let doc = success(&invoke_data(&home, data_request(&repo, "read_changes")));
+        let change = doc["changes"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["changeId"] == a["changeId"])
+            .unwrap();
+        let current: std::collections::BTreeSet<_> = change["currentRevisionRefs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["revisionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(current, [successor, predecessor].into_iter().collect());
+    }
 }
 
 fn intervening_writer(intent: &str) {

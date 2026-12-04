@@ -297,11 +297,13 @@ native enrollment qualification.
 
 On macOS and Windows, the `__owned-change-v1 <enrollment-request-hex> <mode> change create ...`
 entry selects a disposable whole-command owner before the real CLI parser and signing
-handler. Modes are `enroll-empty`, `resume`, and the diagnostic
-`resume-cut-after-presence` (exit79 after the durable presence proof and SQL-owner finish,
-before settlement). Only an explicitly assigned disposable clone-local repository is
-admitted by this development workflow. The same request and Change operation ID must
-survive retry.
+handler. Use `enroll-empty` to enroll and `resume` to retry. Two diagnostic modes exit 79
+after the SQLite owner finishes. `resume-cut-after-intent` stops after the next new durable
+intent, before its event file is published. `resume-cut-after-presence` stops after proof
+of publication, before settlement. Both use an explicitly assigned disposable clone-local
+repository. Retry with the same request and operation ID. Once the ledger proves absence,
+the same signed event gets a fresh physical attempt. A receipt or proof of presence retains
+the publishing attempt ID.
 
 After initial capture, explicitly rebuild the enrolled projection and request
 `{"review_cursor":{"changeId":"…","revisionId":"…"}}` through `__owned-data-v1`.
@@ -310,7 +312,9 @@ Pass the returned `reviewCursor.token` to the private `change capture` handler w
 This replaces one exact current Revision in the same Change with a newly proposed Revision.
 A retry requires the original source, options, operation ID and signer. The frozen plan
 binds its three signed events to the progress position at admission. An intervening
-writer prevents an incomplete replacement from continuing. A finished replacement can
+writer prevents an incomplete replacement from continuing. If membership was recorded before
+the interruption, the successor and each predecessor with a missing supersession remain current.
+Rebuild to inspect those Revisions and the relations that were recorded. A finished replacement can
 be retried after later writes have settled. Rebuild explicitly to read the new current
 Revision. Existing observations remain addressable on their original Revision.
 

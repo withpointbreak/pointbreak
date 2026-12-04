@@ -72,7 +72,7 @@ struct CommandState {
     request: String,
     enroll_empty: bool,
     used: bool,
-    cut_after_presence: bool,
+    cut: Option<&'static str>,
     binding: Option<(Rc<CloneBindingGuard>, PathBuf, PathBuf)>,
     diagnostic: Option<String>,
     step_events: bool,
@@ -87,6 +87,17 @@ thread_local! {
 #[doc(hidden)]
 pub struct OwnedChangeCommand {
     _permit: owner::OwnedProcessPermit,
+}
+impl OwnedChangeCommand {
+    #[doc(hidden)]
+    pub fn cut_after_next_intent(&self) {
+        COMMAND.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .expect("owned change command")
+                .cut = Some("after-new-intent")
+        });
+    }
 }
 impl Drop for OwnedChangeCommand {
     fn drop(&mut self) {
@@ -124,7 +135,7 @@ pub unsafe fn enter_owned_change_command(
             request,
             enroll_empty,
             used: false,
-            cut_after_presence,
+            cut: cut_after_presence.then_some("after-presence-owner-finish"),
             binding: None,
             diagnostic: None,
             step_events,
@@ -881,16 +892,12 @@ pub(in crate::session) fn record_prepared(
             file.sync_all().map_err(io)?;
         }
         scope.validate()?;
-        let attempt = sha256_json_hex(
-            &serde_json::json!({"domain":"pointbreak.change-create-progress-attempt.v1",
-            "operationId":operation.operation,"eventKey":event.idempotency_key}),
-        )?;
-        let result = c4::append(
+        let (result, attempt) = c4::append_planned(
             &scope.root,
             &scope.authority,
             &scope.request,
             &scope.actor,
-            &attempt,
+            &operation.operation,
             c4::prepare(event.clone())?,
         )?;
         scope.validate()?;
@@ -987,14 +994,13 @@ fn event_gap() -> Result<()> {
     Ok(())
 }
 
-// One explicit private interruption control: after the durable presence proof,
-// before settling its original obligation. No environment grants this control.
+// Private process cuts run only after the corresponding SQL owner has finished.
 pub(super) fn boundary(at: &str) -> Result<()> {
-    let cut = COMMAND.with(|slot| slot.borrow().as_ref().is_some_and(|s| s.cut_after_presence));
-    if cut && at == "after-presence-owner-finish" {
+    let cut = COMMAND.with(|slot| slot.borrow().as_ref().and_then(|s| s.cut));
+    if cut == Some(at) {
         owner::require_quiescent()?;
         // SAFETY: only the audited disposable command can install this control;
-        // C4 has closed its SQL owner and established the presence-proof barrier.
+        // C4 has closed its SQL owner at the durable boundary.
         unsafe { libc::_exit(79) }
     }
     Ok(())
