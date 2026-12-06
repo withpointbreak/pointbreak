@@ -568,6 +568,41 @@ mod contract_tests {
             }
         }
 
+        // Query-plan tests measure SQLite work against the generation this fixture
+        // just published. Live reads and their freshness refusals
+        // are exercised separately through DerivedHistoryAccess.
+        fn published_snapshot(
+            &self,
+        ) -> (
+            TruthCursor,
+            crate::session::derived_access::sqlite::ExactRevisionFactReadSnapshot,
+        ) {
+            use crate::session::derived_access::generation::GenerationLayout;
+            use crate::session::derived_access::service::DerivedAccessService;
+            use crate::session::derived_access::sqlite::CursorLedgerIdentity;
+
+            let layout = GenerationLayout::new(&self.root).unwrap();
+            let published = layout
+                .current_publication()
+                .unwrap()
+                .expect("published fixture generation");
+            let descriptor = layout.descriptor(&published).unwrap();
+            let observed = TruthCursor::new(descriptor.epoch, descriptor.head_sequence);
+            let service = DerivedAccessService::open_at(
+                &self.root,
+                &layout.generation(&published.generation_id),
+                CursorLedgerIdentity::new(opaque_path_identity("store", &self.root).unwrap()),
+            )
+            .unwrap();
+            let LocatorRead::Ready(snapshot) = service
+                .exact_revision_fact_read_snapshot_at(observed)
+                .unwrap()
+            else {
+                panic!("fixture checkpoint must match its published descriptor");
+            };
+            (observed, snapshot)
+        }
+
         fn append_unrelated_change(&self, index: usize) {
             record(&self.store, &unrelated_change_event(index));
         }
@@ -994,17 +1029,7 @@ mod contract_tests {
     #[test]
     fn component_selection_covers_head_superseded_and_absent_seeds() {
         let fixture = DetailFixture::new(4, 0);
-        let CurrentRead::Ready(current) = fixture.access.current().unwrap() else {
-            panic!("fixture generation must be current");
-        };
-        let observed = current.authority_head();
-        let LocatorRead::Ready(snapshot) = current
-            .service()
-            .exact_revision_fact_read_snapshot_at(observed)
-            .unwrap()
-        else {
-            panic!("fixture snapshot must be current");
-        };
+        let (observed, snapshot) = fixture.published_snapshot();
 
         let from_head = snapshot
             .revision_component_event_ids(&fixture.head_revision, observed)
@@ -1039,17 +1064,7 @@ mod contract_tests {
     #[test]
     fn component_selection_pins_planner_fences_and_single_scan_growth() {
         fn probe(fixture: &DetailFixture) -> (Vec<String>, u64, usize) {
-            let CurrentRead::Ready(current) = fixture.access.current().unwrap() else {
-                panic!("fixture generation must be current");
-            };
-            let observed = current.authority_head();
-            let LocatorRead::Ready(snapshot) = current
-                .service()
-                .exact_revision_fact_read_snapshot_at(observed)
-                .unwrap()
-            else {
-                panic!("fixture snapshot must be current");
-            };
+            let (observed, snapshot) = fixture.published_snapshot();
             let details = snapshot
                 .revision_component_event_query_plan(&fixture.head_revision, observed)
                 .expect("read component query plan");
@@ -1097,17 +1112,7 @@ mod contract_tests {
     #[test]
     fn removal_audit_closure_is_priced_by_removal_cardinality() {
         fn audit_probe(fixture: &DetailFixture) -> (u64, usize) {
-            let CurrentRead::Ready(current) = fixture.access.current().unwrap() else {
-                panic!("fixture generation must be current");
-            };
-            let observed = current.authority_head();
-            let LocatorRead::Ready(snapshot) = current
-                .service()
-                .exact_revision_fact_read_snapshot_at(observed)
-                .unwrap()
-            else {
-                panic!("fixture snapshot must be current");
-            };
+            let (observed, snapshot) = fixture.published_snapshot();
             let steps = snapshot
                 .store_removal_audit_vm_steps(observed)
                 .expect("measure removal-audit work");
