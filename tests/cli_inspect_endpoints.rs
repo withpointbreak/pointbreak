@@ -452,23 +452,16 @@ fn change_attention_serves_a_bounded_empty_ready_page() {
     );
 }
 
-#[test]
-fn oversized_revision_reply_preserves_the_ordinary_inspector_child() {
+fn with_inspector_data_child(
+    repo: &std::path::Path,
+    reply_limit: usize,
+    check: impl FnOnce(&mut dyn FnMut(&str, &[&str]) -> (String, Value)),
+) {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::process::Stdio;
 
     use base64::Engine as _;
 
-    let fixture = exact_revision_floor_fixture();
-    let path = format!(
-        "/api/v2/changes/{}/revisions/{}?artifactHash={}",
-        urlencode(&fixture.change_id),
-        urlencode(&fixture.revision_id),
-        urlencode(&fixture.artifact_hash),
-    );
-    let inspector = Inspector::spawn_current(fixture.repo.path());
-    assert!(inspector.get_text(&path).len() > 4096);
-    drop(inspector);
     let mut child = support::pointbreak_command()
         .arg("__inspect-data-v1")
         .stdin(Stdio::piped())
@@ -484,21 +477,19 @@ fn oversized_revision_reply_preserves_the_ordinary_inspector_child() {
         output.read_line(&mut line).unwrap();
         serde_json::from_str(&line).expect("one complete Inspector reply")
     };
-    // A small receiver budget exercises the same boundary with an ordinary fixture.
     let startup = exchange(serde_json::json!({
-        "kind":"start", "epoch":1, "repo":fixture.repo.path(), "selection":null, "reply_frame_limit":4096,
+        "kind":"start", "epoch":1, "repo":repo, "selection":null, "reply_frame_limit":reply_limit,
     }));
     assert_eq!(startup["response"]["status"], "200 OK");
-    for (operation, path, expected) in [
-        (1, path, "502 Bad Gateway"),
-        (2, "/api/version".into(), "200 OK"),
-    ] {
+    let mut operation = 0;
+    check(&mut |path, _counting| {
+        operation += 1;
         let id = format!("request-{operation}");
         let request = serde_json::json!({"method":"GET", "target":path});
         #[cfg(feature = "longitudinal-counting")]
         let request = {
             let mut request = request;
-            request["counting"] = serde_json::json!([]);
+            request["counting"] = serde_json::json!(_counting);
             request
         };
         let reply = exchange(serde_json::json!({
@@ -507,22 +498,91 @@ fn oversized_revision_reply_preserves_the_ordinary_inspector_child() {
         assert_eq!(reply["epoch"], 1);
         assert_eq!(reply["operation"], operation);
         assert_eq!(reply["request_id"], id);
-        assert_eq!(reply["response"]["status"], expected);
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(reply["response"]["body"].as_str().unwrap())
             .unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        if operation == 1 {
-            assert_eq!(
-                body["error"],
-                "Inspector response exceeds the transport limit"
-            );
-        } else {
-            assert_eq!(body["schema"], "pointbreak.version");
-        }
-    }
+        (
+            reply["response"]["status"].as_str().unwrap().to_owned(),
+            serde_json::from_slice(&bytes).unwrap(),
+        )
+    });
     drop(input);
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn oversized_revision_reply_preserves_the_ordinary_inspector_child() {
+    let fixture = exact_revision_floor_fixture();
+    let path = format!(
+        "/api/v2/changes/{}/revisions/{}?artifactHash={}",
+        urlencode(&fixture.change_id),
+        urlencode(&fixture.revision_id),
+        urlencode(&fixture.artifact_hash),
+    );
+    let inspector = Inspector::spawn_current(fixture.repo.path());
+    assert!(inspector.get_text(&path).len() > 4096);
+    drop(inspector);
+    with_inspector_data_child(fixture.repo.path(), 4096, |request| {
+        let (status, body) = request(&path, &[]);
+        assert_eq!(status, "502 Bad Gateway");
+        assert_eq!(
+            body["error"],
+            "Inspector response exceeds the transport limit"
+        );
+        let (status, body) = request("/api/version", &[]);
+        assert_eq!(status, "200 OK");
+        assert_eq!(body["schema"], "pointbreak.version");
+    });
+}
+
+#[cfg(feature = "longitudinal-counting")]
+#[test]
+fn rejected_counting_requests_preserve_the_ordinary_inspector_child() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let repo = GitRepo::new();
+    repo.write("README.md", "counting request fixture\n");
+    repo.commit_all("base");
+    let hash = "a".repeat(64);
+    let mut envelope = serde_json::json!({
+        "runIdentity":hash,
+        "context":{
+            "rootIdentity":hash, "operation":"GET /api/version", "phase":"warm",
+            "baseExecutionIdentitySha256":hash, "derivativeExecutionIdentitySha256":hash,
+            "manifestSha256":hash, "scheduleSha256":hash, "success":false,
+            "semanticResultSha256":hash, "includeCapacityOwnership":false,
+        },
+    });
+    let encode = |value: &Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(value).unwrap());
+    let valid = encode(&envelope);
+    envelope["context"]["rootIdentity"] = "".into();
+    let invalid_context = encode(&envelope);
+    envelope["runIdentity"] = "".into();
+    let invalid_identity = encode(&envelope);
+    let invalid_json = URL_SAFE_NO_PAD.encode(b"missing envelope");
+    let successor =
+        URL_SAFE_NO_PAD.encode(br#"{"timelinePostPinBarrier":{"setupCounterReceiptSha256":""}}"#);
+    with_inspector_data_child(repo.path(), 1024 * 1024, |request| {
+        for (headers, code) in [
+            (vec!["!"], "invalid_counting_request"),
+            (vec![invalid_json.as_str()], "invalid_counting_request"),
+            (vec![valid.as_str(); 2], "invalid_counting_request"),
+            (vec![invalid_identity.as_str()], "invalid_counting_request"),
+            (vec![invalid_context.as_str()], "invalid_counter_receipt"),
+            (vec![successor.as_str()], "unsupported_barrier_contract"),
+        ] {
+            let (status, body) = request("/api/version", &headers);
+            assert_eq!(status, "400 Bad Request");
+            assert_eq!(body["schema"], "pointbreak.longitudinal-counting-error.v1");
+            assert_eq!(body["code"], code);
+        }
+        for headers in [vec![], vec![valid.as_str()]] {
+            let (status, body) = request("/api/version", &headers);
+            assert_eq!(status, "200 OK");
+            assert_eq!(body["schema"], "pointbreak.version");
+        }
+    });
 }
 
 #[test]

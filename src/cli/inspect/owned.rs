@@ -888,12 +888,12 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                             );
                             observed = status;
                             response
-                        })?
+                        })
                     } else {
                         let response = super::server::data_response(
                             state.as_ref().expect("legacy state"),
                             &request,
-                        )?;
+                        );
                         observed = status();
                         response
                     }
@@ -903,7 +903,7 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                     let response = super::server::data_response(
                         state.as_ref().expect("legacy state"),
                         &request,
-                    )?;
+                    );
                     observed = status();
                     response
                 }
