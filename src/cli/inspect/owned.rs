@@ -94,6 +94,9 @@ pub(super) struct DataRequest {
 enum CommandFrame {
     Start {
         epoch: u64,
+        /// The receiver can advertise a smaller capacity than the child maximum.
+        #[serde(default)]
+        reply_frame_limit: Option<usize>,
         repo: PathBuf,
         selection: Option<EnrollmentSelection>,
     },
@@ -160,19 +163,76 @@ fn unavailable(message: &str) -> Response {
 fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|poison| poison.into_inner())
 }
+/// Stage the complete JSON line before touching the pipe. Only the local size
+/// check can be recovered from. A partial pipe write still retires the child.
+struct FrameBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for FrameBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn try_write_frame(
+    value: &impl Serialize,
+    output: &mut impl Write,
+    limit: usize,
+) -> std::io::Result<bool> {
+    let mut frame = FrameBuffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    if let Err(error) = serde_json::to_writer(&mut frame, value) {
+        if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
+            return Ok(false);
+        }
+        return Err(error.into());
+    }
+    output.write_all(&frame.bytes)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(true)
+}
+
 fn write_frame(
     value: &impl Serialize,
     output: &mut impl Write,
     limit: usize,
 ) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    if bytes.len() > limit {
-        return Err(std::io::Error::other("owned Inspector frame limit"));
+    if try_write_frame(value, output, limit)? {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("owned Inspector frame limit"))
     }
-    output.write_all(&bytes)?;
-    output.write_all(b"\n")?;
-    output.flush()
 }
+
+fn write_reply(mut reply: Reply, output: &mut impl Write, limit: usize) -> std::io::Result<()> {
+    if try_write_frame(&reply, output, limit)? {
+        return Ok(());
+    }
+    reply.response = Response::json_error(
+        "502 Bad Gateway",
+        "Inspector response exceeds the transport limit",
+    );
+    if try_write_frame(&reply, output, limit)? {
+        return Ok(());
+    }
+    // The status observation can itself exceed the frame budget.
+    reply.status = serde_json::Value::Null;
+    write_frame(&reply, output, limit)
+}
+
 fn read_frame<T: serde::de::DeserializeOwned>(
     input: &mut impl BufRead,
     limit: usize,
@@ -240,6 +300,7 @@ impl Supervisor {
                         write_frame(
                             &CommandFrame::Start {
                                 epoch,
+                                reply_frame_limit: Some(RESPONSE_LIMIT),
                                 repo,
                                 selection,
                             },
@@ -708,12 +769,16 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
         let mut input = BufReader::new(std::io::stdin());
         let CommandFrame::Start {
             epoch,
+            reply_frame_limit,
             repo,
             selection,
         } = read_frame(&mut input, REQUEST_LIMIT)?
         else {
             return Err("missing Inspector bootstrap".into());
         };
+        let reply_limit = reply_frame_limit
+            .unwrap_or(RESPONSE_LIMIT)
+            .min(RESPONSE_LIMIT);
         // This transport is shared by ordinary Inspector. Admit its ordinary
         // bootstrap without the experimental feature, but refuse any enrolled
         // selection before native ownership or repository/service acquisition.
@@ -791,8 +856,8 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_else(|| enrolled_status("unavailable", None))
         };
-        write_frame(
-            &Reply {
+        write_reply(
+            Reply {
                 epoch,
                 operation: 0,
                 request_id: String::new(),
@@ -800,7 +865,7 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                 status: status(),
             },
             &mut output,
-            RESPONSE_LIMIT,
+            reply_limit,
         )?;
         for (operation, request_id, request, cancelled) in receive {
             let mut observed = status();
@@ -862,8 +927,8 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                 owner.finish_inspector_operation(&cancelled, false);
                 response
             };
-            write_frame(
-                &Reply {
+            write_reply(
+                Reply {
                     epoch,
                     operation,
                     request_id,
@@ -871,7 +936,7 @@ pub(crate) fn child_main(arguments: Vec<std::ffi::OsString>) -> std::process::Ex
                     status: observed,
                 },
                 &mut output,
-                RESPONSE_LIMIT,
+                reply_limit,
             )?;
             if active.as_ref().is_some_and(|(id, _)| *id == operation) {
                 *active = None;
@@ -1017,6 +1082,51 @@ mod tests {
         }
         assert!(read_frame::<serde_json::Value>(&mut std::io::Cursor::new(b"12345\n"), 4).is_err());
     }
+    #[test]
+    fn compact_replies_preserve_binary_bytes_at_the_exact_frame_boundary() {
+        let mut response = Response::json_ok(String::new());
+        response.body = (0..=255).cycle().take(3072).collect();
+        let body = response.body.clone();
+        let reply = Reply {
+            epoch: 3,
+            operation: 7,
+            request_id: "exact".into(),
+            response,
+            status: serde_json::json!({"availability":"current"}),
+        };
+        let limit = serde_json::to_vec(&reply).unwrap().len();
+        assert!(limit < body.len() * 2);
+        let mut wire = Vec::new();
+        write_reply(reply, &mut wire, limit).unwrap();
+        assert_eq!(wire.len(), limit + 1);
+        let reply: Reply = read_frame(&mut wire.as_slice(), limit).unwrap();
+        assert_eq!(reply.response.body, body);
+
+        wire.clear();
+        write_reply(reply, &mut wire, limit - 1).unwrap();
+        let refused: Reply = read_frame(&mut wire.as_slice(), limit - 1).unwrap();
+        assert!(matches_reply(3, 7, "exact", &refused));
+        assert_eq!(refused.response.status, "502 Bad Gateway");
+        assert_eq!(refused.status["availability"], "current");
+    }
+
+    #[test]
+    fn oversized_status_returns_a_correlated_error_without_a_stale_observation() {
+        let reply = Reply {
+            epoch: 3,
+            operation: 8,
+            request_id: "status".into(),
+            response: Response::json_ok("null".into()),
+            status: serde_json::json!({"detail": "x".repeat(1024)}),
+        };
+        let mut wire = Vec::new();
+        write_reply(reply, &mut wire, 512).unwrap();
+        let refused: Reply = read_frame(&mut wire.as_slice(), 512).unwrap();
+        assert!(matches_reply(3, 8, "status", &refused));
+        assert_eq!(refused.response.status, "502 Bad Gateway");
+        assert!(refused.status.is_null());
+    }
+
     #[test]
     fn stale_responses_and_partial_retirement_never_admit_reuse() {
         let reply = Reply {

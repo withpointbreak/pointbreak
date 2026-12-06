@@ -778,10 +778,31 @@ const FAVICON_SVG: &[u8] = include_bytes!("assets/favicon.svg");
 const FAVICON_PNG: &[u8] = include_bytes!("assets/favicon.png");
 const FAVICON_DARK_PNG: &[u8] = include_bytes!("assets/favicon-dark.png");
 
+// This encoding is private to the data-child pipe. HTTP still carries the
+// original bytes, including binary assets and non-UTF-8 capture data.
+mod ipc_body {
+    use base64::Engine as _;
+    use base64::display::Base64Display;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(body: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&Base64Display::new(body, &STANDARD))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        let encoded = <&str>::deserialize(deserializer)?;
+        STANDARD.decode(encoded).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Response {
     pub(super) status: String,
     content_type: String,
+    #[serde(with = "ipc_body")]
     pub(super) body: Vec<u8>,
     content_security_policy: bool,
     headers: Vec<(String, String)>,

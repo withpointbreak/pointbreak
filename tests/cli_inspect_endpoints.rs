@@ -453,6 +453,79 @@ fn change_attention_serves_a_bounded_empty_ready_page() {
 }
 
 #[test]
+fn oversized_revision_reply_preserves_the_ordinary_inspector_child() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::Stdio;
+
+    use base64::Engine as _;
+
+    let fixture = exact_revision_floor_fixture();
+    let path = format!(
+        "/api/v2/changes/{}/revisions/{}?artifactHash={}",
+        urlencode(&fixture.change_id),
+        urlencode(&fixture.revision_id),
+        urlencode(&fixture.artifact_hash),
+    );
+    let inspector = Inspector::spawn_current(fixture.repo.path());
+    assert!(inspector.get_text(&path).len() > 4096);
+    drop(inspector);
+    let mut child = support::pointbreak_command()
+        .arg("__inspect-data-v1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut exchange = |frame: Value| -> Value {
+        writeln!(input, "{frame}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("one complete Inspector reply")
+    };
+    // A small receiver budget exercises the same boundary with an ordinary fixture.
+    let startup = exchange(serde_json::json!({
+        "kind":"start", "epoch":1, "repo":fixture.repo.path(), "selection":null, "reply_frame_limit":4096,
+    }));
+    assert_eq!(startup["response"]["status"], "200 OK");
+    for (operation, path, expected) in [
+        (1, path, "502 Bad Gateway"),
+        (2, "/api/version".into(), "200 OK"),
+    ] {
+        let id = format!("request-{operation}");
+        let request = serde_json::json!({"method":"GET", "target":path});
+        #[cfg(feature = "longitudinal-counting")]
+        let request = {
+            let mut request = request;
+            request["counting"] = serde_json::json!([]);
+            request
+        };
+        let reply = exchange(serde_json::json!({
+            "kind":"request","epoch":1,"operation":operation,"request_id":id,"request":request,
+        }));
+        assert_eq!(reply["epoch"], 1);
+        assert_eq!(reply["operation"], operation);
+        assert_eq!(reply["request_id"], id);
+        assert_eq!(reply["response"]["status"], expected);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(reply["response"]["body"].as_str().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if operation == 1 {
+            assert_eq!(
+                body["error"],
+                "Inspector response exceeds the transport limit"
+            );
+        } else {
+            assert_eq!(body["schema"], "pointbreak.version");
+        }
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn exact_route_floor_pins_success_bytes_and_stamp_equality() {
     let store = representative_store();
     let inspector = Inspector::spawn_current(store.repo.path());

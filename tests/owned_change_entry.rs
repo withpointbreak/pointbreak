@@ -575,7 +575,9 @@ fn owned_inspector_child_pins_routes_and_refuses_stale_generation() {
         assert_eq!(reply["epoch"], 7);
         assert_eq!(reply["operation"], operation);
         assert_eq!(reply["request_id"], request_id);
-        let bytes = serde_json::from_value::<Vec<u8>>(reply["response"]["body"].clone()).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(reply["response"]["body"].as_str().unwrap())
+            .unwrap();
         let body = serde_json::from_slice::<Value>(&bytes).unwrap();
         (reply, body)
     };
@@ -750,6 +752,7 @@ fn owned_inspector_child_pins_routes_and_refuses_stale_generation() {
     assert!(receive.try_recv().is_err(), "wrong epoch received a reply");
     println!("owned child refused wrong epoch and exited before stdin EOF; fixture retained");
 }
+use base64::Engine as _;
 
 fn invoke(home: &Path, profile: &str, args: &[String]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pointbreak"))
