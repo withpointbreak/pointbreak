@@ -6379,6 +6379,105 @@ describe("Change-first composition", () => {
     ).toBe(false);
   });
 
+  it("restores the first exact reading when a later child read overlaps rebuild completion", async () => {
+    const hash =
+      "#/changes/change%3Asha256%3Aone/revisions/revision%3Asha256%3Aone?artifactHash=sha256%3Aartifact";
+    history.replaceState(null, "", `/${hash}`);
+    await new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+    let posts = 0;
+    let rebuilt = false;
+    let profiles = 0;
+    let exactReads = 0;
+    const detailKey = () =>
+      document.querySelector<HTMLElement>("#detail-body")?.dataset
+        .changeReadingKey;
+    const delay = (ms: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const json = (value: unknown) => new Response(JSON.stringify(value));
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const path = String(input);
+      if (path === "/api/identity") return new Response("{}", { status: 503 });
+      if (path.startsWith("/api/derived-access/")) {
+        if (init?.method === "POST") posts++;
+        const inFlight = posts > 0 && !rebuilt;
+        const running = posts > 0;
+        return json({
+          schema: "pointbreak.inspect-derived-access-status",
+          version: 1,
+          active: true,
+          availability: "unavailable",
+          namespace: "stable",
+          servingCurrent: false,
+          rebuildInFlight: inFlight,
+          rebuildPaused: false,
+          fallbackInFlight: false,
+          actions: inFlight ? ["wait", "cancel"] : ["retry"],
+          child: {
+            epoch: 1,
+            operation: running ? (rebuilt ? 9 : 8) : null,
+            requestId: running ? (rebuilt ? "9" : "8").repeat(32) : null,
+            lastCompletedOperation: rebuilt ? 8 : 7,
+            lastCompletedRequestId: (rebuilt ? "8" : "7").repeat(32),
+            lastCompletedKind: rebuilt ? "rebuild" : "read",
+            lastCompletedOutcome: rebuilt ? "succeeded" : "failed",
+            state: running ? "running" : "completed",
+            detail: "",
+            cooperativeCancellation: true,
+            observationOnly: true,
+            observationPending: false,
+            observedAtUnixMilliseconds: 100,
+            observationAgeMilliseconds: 0,
+          },
+        });
+      }
+      if (path === "/api/v2/profile") {
+        profiles++;
+        if (!rebuilt) return new Response("{}", { status: 503 });
+        await delay(1700);
+        return json(profile);
+      }
+      if (
+        path.startsWith("/api/v2/changes?") ||
+        path.startsWith("/api/v2/attention?")
+      ) {
+        await delay(path.includes("attention") ? 11500 : 5700);
+        return json(page(path.includes("attention") ? "attention" : "changes"));
+      }
+      if (isExactRevisionPath(path)) {
+        exactReads++;
+        await delay(5800);
+        return json(revisionDetail());
+      }
+      throw new Error(`unexpected ${path}`);
+    }) as typeof fetch;
+    const { bootstrapChangeInspector } = await import(
+      "../src/change-inspector"
+    );
+    vi.useFakeTimers();
+    await bootstrapChangeInspector();
+    await vi.advanceTimersByTimeAsync(0);
+    document.querySelector<HTMLButtonElement>("#derived-access-retry")?.click();
+    await vi.advanceTimersByTimeAsync(3050);
+    expect(posts).toBe(1);
+    expect(profiles).toBe(1);
+    rebuilt = true;
+    await vi.advanceTimersByTimeAsync(750);
+    expect(profiles).toBe(2);
+    await vi.advanceTimersByTimeAsync(20_900);
+    expect(exactReads).toBe(1);
+    expect(detailKey()).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1800);
+    expect(location.hash).toBe(hash);
+    expect(detailKey()).toBe(`${hash}:sha256:generation`);
+    expect(posts).toBe(1);
+    expect(exactReads).toBe(1);
+    const publishedProfiles = profiles;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(profiles).toBeGreaterThan(publishedProfiles);
+    expect(exactReads).toBe(1);
+    expect(detailKey()).toBe(`${hash}:sha256:generation`);
+  });
+
   it("a recovery refresh has the same 10 second reading expiry without a cycle bound", async () => {
     vi.useFakeTimers();
     history.replaceState(

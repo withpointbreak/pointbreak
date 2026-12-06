@@ -203,10 +203,12 @@ fn product_owns_the_only_sqlite_core_and_normal_dependency_closure() {
         .map(|(dependencies, _)| dependencies)
         .expect("normal dependency section");
     let libsqlite3 = dependency_line(normal_dependencies, "libsqlite3-sys");
+    assert!(libsqlite3.contains("package = \"pointbreak-libsqlite3-sys\""));
     assert!(libsqlite3.contains("features = [\"bundled\"]"));
     assert!(!libsqlite3.contains("optional = true"));
 
     let rusqlite = dependency_line(normal_dependencies, "rusqlite");
+    assert!(rusqlite.contains("package = \"pointbreak-rusqlite\""));
     assert!(rusqlite.contains("default-features = false"));
     for feature in ["backup", "bundled", "limits"] {
         assert!(rusqlite.contains(&format!("\"{feature}\"")));

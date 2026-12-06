@@ -347,7 +347,7 @@ fn land_commit_with_hooks(
     let write_store = resolve_change_write_store(&options.repo)?;
     let worktree_root = write_store.worktree_root();
     let storage = LocalStorage::new(write_store.store_dir());
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
 
     before_publication();
     // Re-read the exact graph/artifact and resolve the original candidate spelling
@@ -1148,16 +1148,24 @@ mod tests {
     }
 
     fn store_inventory(repo: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        use crate::session::store::authority_lock::STORE_AUTHORITY_LOCK_FILE;
+
         fn visit(root: &Path, path: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
             for entry in std::fs::read_dir(path).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     visit(root, &path, out);
                 } else {
-                    out.insert(
-                        path.strip_prefix(root).unwrap().to_owned(),
-                        std::fs::read(path).unwrap(),
-                    );
+                    let relative = path.strip_prefix(root).unwrap();
+                    // Windows enforces the writer's byte-range lock. This coordination
+                    // file is empty, so its length proves its contents while held.
+                    let bytes = if relative == Path::new(STORE_AUTHORITY_LOCK_FILE) {
+                        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+                        Vec::new()
+                    } else {
+                        std::fs::read(&path).unwrap()
+                    };
+                    out.insert(relative.to_owned(), bytes);
                 }
             }
         }

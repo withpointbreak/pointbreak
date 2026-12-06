@@ -327,7 +327,7 @@ pub(crate) fn ingest_events_with_clock(
     let write_store = resolve_write_store(&options.repo)?;
     let store_dir = write_store.store_dir();
     let storage = LocalStorage::new(store_dir);
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
 
     // The public Vec contract validates its complete caller-owned input before
     // the streaming writer opens, preserving attribution atomicity.

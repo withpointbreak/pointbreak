@@ -149,7 +149,7 @@ pub fn port_review_fact(options: FactPortOptions) -> Result<FactPortResultV1> {
 
     let write_store = resolve_change_write_store(&options.repo)?;
     let storage = LocalStorage::new(write_store.store_dir());
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
     let writer = writer_from_options(write_store.worktree_root(), options.actor_id.as_ref());
     let payload = build_review_fact_ported(
         ReviewFactPortDraftV1 {

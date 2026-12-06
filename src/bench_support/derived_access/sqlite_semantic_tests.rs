@@ -2219,7 +2219,7 @@ fn proposal_carrier_inventory_is_indexed_and_retains_no_summary_material() {
     append(&adapter, &conflicting, 2);
 
     let inventory = adapter.semantic_inventory().expect("semantic inventory");
-    assert_eq!(inventory.schema_version, 9);
+    assert_eq!(inventory.schema_version, 10);
     assert_eq!(inventory.proposal_carrier_count, 3);
     assert!(
         inventory
@@ -3619,7 +3619,7 @@ fn append_restart_and_selected_detail_do_not_rebuild_full_projections() {
         inventory.profile_id,
         "pointbreak.sqlite-derived-access-semantic.v1"
     );
-    assert_eq!(inventory.schema_version, 9);
+    assert_eq!(inventory.schema_version, 10);
     assert_eq!(inventory.fact_count, 1);
     assert_eq!(inventory.retained_body_object_bytes, 0);
     assert_eq!(
@@ -3759,7 +3759,13 @@ fn semantic_inventory_measures_retained_body_or_object_payload_columns() {
 
 #[test]
 fn append_restart_and_detail_counters_are_flat_after_prior_history() {
-    fn measured(prior_events: usize) -> crate::bench_support::longitudinal::LongitudinalCountersV1 {
+    fn measured(
+        prior_events: usize,
+        expected_probes: u64,
+    ) -> (
+        crate::bench_support::longitudinal::LongitudinalCountersV1,
+        u64,
+    ) {
         let root = tempfile::tempdir().expect("root");
         let adapter = open_adapter(root.path());
         for index in 0..prior_events {
@@ -3795,15 +3801,24 @@ fn append_restart_and_detail_counters_are_flat_after_prior_history() {
             )
             .expect("known revision");
         }
-        scope.snapshot().counters
+        let (other_opens, safety_probes, absent, present) = scope.carrier_open_classification();
+        assert_eq!(
+            (safety_probes, absent, present),
+            (expected_probes, expected_probes, 0)
+        );
+        let counters = scope.snapshot().counters;
+        assert_eq!(counters.carrier_opens, other_opens + safety_probes);
+        (counters, other_opens)
     }
 
-    let empty = measured(0);
-    let retained = measured(64);
+    // The first ordinary writer checks enrollment before creating the lock file
+    // and again under that lock. Subsequent writers still check under the lock.
+    let (empty, empty_other_opens) = measured(0, 2);
+    let (retained, retained_other_opens) = measured(64, 1);
     assert_eq!(retained.event_folds, empty.event_folds);
     assert_eq!(retained.projection_rebuilds, empty.projection_rebuilds);
     assert_eq!(retained.state_rebuilds, empty.state_rebuilds);
-    assert_eq!(retained.carrier_opens, empty.carrier_opens);
+    assert_eq!(retained_other_opens, empty_other_opens);
     assert_eq!(retained.event_decodes, empty.event_decodes);
     assert_eq!(retained.event_validations, empty.event_validations);
 }

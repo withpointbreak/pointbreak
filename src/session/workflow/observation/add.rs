@@ -181,7 +181,14 @@ pub struct ObservationAddResult {
     pub diagnostics: Vec<ProjectionDiagnostic>,
 }
 
+#[cfg(any(target_os = "macos", windows))]
+mod owned;
+
 pub fn record_observation(options: ObservationAddOptions) -> Result<ObservationAddResult> {
+    #[cfg(any(target_os = "macos", windows))]
+    if crate::session::append_progress::consumer::selected() {
+        return owned::record(options);
+    }
     // Validation/derivation reads resolve the writer-visible union (linked store
     // ∪ unsynced local events) so a fact attached in a linked checkout validates
     // against everything the writer can see. The write half below writes through
@@ -227,171 +234,172 @@ pub fn record_observation(options: ObservationAddOptions) -> Result<ObservationA
     )?;
     let target = resolve_observation_target(&worktree_root, &resolved, &options.target)?;
     let title = required_title(options.title.as_deref())?;
-
-    let result = write_observation_event(ObservationWriteInput {
-        repo: options.repo,
-        resolved,
-        target,
-        track: options.track,
-        title,
-        body: options.body,
-        body_content_type: options.body_content_type,
-        tags: options.tags,
-        confidence: options.confidence,
-        supersedes_observation_ids: options.supersedes_observation_ids,
-        responds_to_observation_ids: options.responds_to_observation_ids,
-        idempotency_key: options.idempotency_key,
-        actor_id: options.actor_id,
-        signing: options.signing,
-        change_write,
-    })?;
-    Ok(result)
-}
-
-struct ObservationWriteInput {
-    repo: PathBuf,
-    resolved: super::ResolvedRevision,
-    target: ReviewTargetRef,
-    track: Option<String>,
-    title: String,
-    body: Option<String>,
-    body_content_type: BodyContentType,
-    tags: Vec<String>,
-    confidence: Option<String>,
-    supersedes_observation_ids: Vec<ObservationId>,
-    responds_to_observation_ids: Vec<ObservationId>,
-    idempotency_key: Option<String>,
-    actor_id: Option<ActorId>,
-    signing: EventSigningOptions,
-    change_write: bool,
-}
-
-fn write_observation_event(input: ObservationWriteInput) -> Result<ObservationAddResult> {
-    let write_store = if input.change_write {
-        resolve_change_write_store(&input.repo)?
+    let write_store = if change_write {
+        resolve_change_write_store(&options.repo)?
     } else {
-        resolve_write_store(&input.repo)?
+        resolve_write_store(&options.repo)?
     };
-    let worktree_root = write_store.worktree_root();
-    let store_dir = write_store.store_dir();
-    let storage = LocalStorage::new(store_dir);
-    prepare_write_landing(&write_store, &storage)?;
-
+    let writer = writer_from_options(write_store.worktree_root(), options.actor_id.as_ref());
+    let storage = LocalStorage::new(write_store.store_dir());
+    let _authority = prepare_write_landing(&write_store, &storage)?;
     let event_store = write_store.event_store()?;
-    let track_id = validated_track_id(input.track.as_deref().ok_or_else(|| {
-        ShoreError::WorkflowInputInvalid {
-            reason: "track is required".to_owned(),
-        }
-    })?)?;
-    let writer = writer_from_options(worktree_root, input.actor_id.as_ref());
-    let body_content_hash = input
-        .body
-        .as_ref()
-        .map(|body| format!("sha256:{}", sha256_bytes_hex(body.as_bytes())));
-    let body_content_type = if body_content_hash.is_some() {
-        input.body_content_type
-    } else {
-        BodyContentType::TextPlain
-    };
-    let tags = input.tags.clone();
-    let (body, body_artifact_path, body_artifact_bytes, body_byte_size) =
-        staged_body(input.body.as_deref())?;
-    // Normalize the fact-pointer lists once (sort *and* dedup) and feed the same
-    // canonical lists to both the content id and the stored payload, so set-equal
-    // or duplicate-bearing re-writes converge byte-identically (GH #324; ADR-0026
-    // D2) instead of hard-conflicting on payload_hash.
-    let supersedes_observation_ids = sorted_unique(input.supersedes_observation_ids);
-    let responds_to_observation_ids = sorted_unique(input.responds_to_observation_ids);
-    let observation_id = build_observation_id(ObservationIdMaterial {
-        target: &input.target,
-        track_id: &track_id,
-        title: &input.title,
-        body_content_hash: body_content_hash.as_deref(),
-        body_content_type: body_content_type.identity_tag(),
-        tags: &input.tags,
-        confidence: input.confidence.as_deref(),
-        supersedes_observation_ids: &supersedes_observation_ids,
-        responds_to_observation_ids: &responds_to_observation_ids,
-        writer_actor_id: writer.actor_id.as_str(),
-    })?;
-    let source_key = input
-        .idempotency_key
-        .as_deref()
-        .unwrap_or_else(|| observation_id.as_str());
-    let idempotency_key = ReviewObservationRecordedPayload::idempotency_key(
-        &input.resolved.revision_id,
-        &track_id,
-        source_key,
-    );
-
-    if !event_store.event_exists(&idempotency_key)?
-        && let (Some(artifact_path), Some(bytes)) =
-            (body_artifact_path.as_deref(), body_artifact_bytes.as_ref())
+    let prepared =
+        PreparedObservation::new(&options, title, target, &resolved.revision_id, &writer)?;
+    if !event_store.event_exists(&prepared.key)?
+        && let (Some(path), Some(bytes)) =
+            (&prepared.payload.body_artifact_path, &prepared.body_bytes)
     {
-        ContentArtifacts::from_backend(write_store.backend())
-            .put_note_body(artifact_path, bytes)?;
+        ContentArtifacts::from_backend(write_store.backend()).put_note_body(path, bytes)?;
     }
-
-    let mut event = ShoreEvent::new(
-        EventType::ReviewObservationRecorded,
-        idempotency_key,
-        EventTarget::for_subject(
-            input.resolved.journal_id,
-            TargetRef::Review(input.target.clone()),
-            Some(track_id.clone()),
-        )?,
+    let event = prepared.event(
+        resolved.journal_id,
         writer,
-        ReviewObservationRecordedPayload {
-            observation_id: observation_id.clone(),
-            target: input.target.clone(),
-            title: input.title,
-            body,
-            body_content_type,
-            body_artifact_path,
-            body_byte_size,
-            body_content_hash: body_content_hash.clone(),
-            tags: input.tags,
-            confidence: input.confidence,
-            supersedes_observation_ids,
-            responds_to_observation_ids,
-        },
         current_timestamp(),
+        &options.signing,
     )?;
-    sign_event_if_requested(&mut event, &input.signing)?;
-    let event_id = event.event_id.clone();
-
-    let mut events_created_by_type = BTreeMap::new();
-    let mut derived = DerivedWriteAggregate::default();
-    let outcome = derived.record(if input.change_write {
+    let acknowledgement = if change_write {
         event_store.record_change_event_once_acknowledged(&event)?
     } else {
         event_store.record_event_once_acknowledged(&event)?
-    });
-    let (events_created, events_existing) = match outcome {
-        EventWriteOutcome::Created => {
-            events_created_by_type.insert("review_observation_recorded".to_owned(), 1);
-            (1, 0)
-        }
-        EventWriteOutcome::Existing | EventWriteOutcome::ExistingDivergentSignature => (0, 1),
     };
+    Ok(prepared.result(resolved.revision_id, event.event_id, acknowledgement))
+}
 
-    let mut diagnostics = Vec::new();
-    let acknowledgement = derived.finish(events_created, events_existing, &mut diagnostics);
+struct PreparedObservation {
+    key: String,
+    track: TrackId,
+    payload: ReviewObservationRecordedPayload,
+    body_bytes: Option<Vec<u8>>,
+}
 
-    Ok(ObservationAddResult {
-        acknowledgement,
-        revision_id: input.resolved.revision_id,
-        observation_id,
-        event_id,
-        track_id,
-        target: input.target,
-        tags,
-        body_content_hash,
-        events_created,
-        events_existing,
-        events_created_by_type,
-        diagnostics,
-    })
+impl PreparedObservation {
+    fn new(
+        input: &ObservationAddOptions,
+        title: String,
+        target: ReviewTargetRef,
+        revision: &RevisionId,
+        writer: &crate::session::event::Writer,
+    ) -> Result<Self> {
+        let track_id = validated_track_id(input.track.as_deref().ok_or_else(|| {
+            ShoreError::WorkflowInputInvalid {
+                reason: "track is required".to_owned(),
+            }
+        })?)?;
+        let body_content_hash = input
+            .body
+            .as_ref()
+            .map(|body| format!("sha256:{}", sha256_bytes_hex(body.as_bytes())));
+        let body_content_type = if body_content_hash.is_some() {
+            input.body_content_type
+        } else {
+            BodyContentType::TextPlain
+        };
+        let (body, body_artifact_path, body_artifact_bytes, body_byte_size) =
+            staged_body(input.body.as_deref())?;
+        // Normalize the fact-pointer lists once (sort *and* dedup) and feed the same
+        // canonical lists to both the content id and the stored payload, so set-equal
+        // or duplicate-bearing re-writes converge byte-identically (GH #324; ADR-0026
+        // D2) instead of hard-conflicting on payload_hash.
+        let supersedes_observation_ids = sorted_unique(input.supersedes_observation_ids.clone());
+        let responds_to_observation_ids = sorted_unique(input.responds_to_observation_ids.clone());
+        let observation_id = build_observation_id(ObservationIdMaterial {
+            target: &target,
+            track_id: &track_id,
+            title: &title,
+            body_content_hash: body_content_hash.as_deref(),
+            body_content_type: body_content_type.identity_tag(),
+            tags: &input.tags,
+            confidence: input.confidence.as_deref(),
+            supersedes_observation_ids: &supersedes_observation_ids,
+            responds_to_observation_ids: &responds_to_observation_ids,
+            writer_actor_id: writer.actor_id.as_str(),
+        })?;
+        let source_key = input
+            .idempotency_key
+            .as_deref()
+            .unwrap_or_else(|| observation_id.as_str());
+        let idempotency_key =
+            ReviewObservationRecordedPayload::idempotency_key(revision, &track_id, source_key);
+
+        Ok(Self {
+            track: track_id,
+            key: idempotency_key,
+            body_bytes: body_artifact_bytes,
+            payload: ReviewObservationRecordedPayload {
+                observation_id,
+                target,
+                title,
+                body,
+                body_content_type,
+                body_artifact_path,
+                body_byte_size,
+                body_content_hash,
+                tags: input.tags.clone(),
+                confidence: input.confidence.clone(),
+                supersedes_observation_ids,
+                responds_to_observation_ids,
+            },
+        })
+    }
+
+    fn event(
+        &self,
+        journal: crate::model::JournalId,
+        writer: crate::session::event::Writer,
+        occurred_at: String,
+        signing: &EventSigningOptions,
+    ) -> Result<ShoreEvent> {
+        let mut event = ShoreEvent::new(
+            EventType::ReviewObservationRecorded,
+            self.key.clone(),
+            EventTarget::for_subject(
+                journal,
+                TargetRef::Review(self.payload.target.clone()),
+                Some(self.track.clone()),
+            )?,
+            writer,
+            self.payload.clone(),
+            occurred_at,
+        )?;
+        sign_event_if_requested(&mut event, signing)?;
+        Ok(event)
+    }
+
+    fn result(
+        self,
+        revision_id: RevisionId,
+        event_id: EventId,
+        write: crate::session::acknowledgement::EventWriteAcknowledgement,
+    ) -> ObservationAddResult {
+        let mut events_created_by_type = BTreeMap::new();
+        let mut derived = DerivedWriteAggregate::default();
+        let outcome = derived.record(write);
+        let (events_created, events_existing) = match outcome {
+            EventWriteOutcome::Created => {
+                events_created_by_type.insert("review_observation_recorded".to_owned(), 1);
+                (1, 0)
+            }
+            EventWriteOutcome::Existing | EventWriteOutcome::ExistingDivergentSignature => (0, 1),
+        };
+
+        let mut diagnostics = Vec::new();
+        let acknowledgement = derived.finish(events_created, events_existing, &mut diagnostics);
+
+        ObservationAddResult {
+            acknowledgement,
+            revision_id,
+            observation_id: self.payload.observation_id,
+            event_id,
+            track_id: self.track,
+            target: self.payload.target,
+            tags: self.payload.tags,
+            body_content_hash: self.payload.body_content_hash,
+            events_created,
+            events_existing,
+            events_created_by_type,
+            diagnostics,
+        }
+    }
 }
 
 pub(crate) struct ObservationIdMaterial<'a> {

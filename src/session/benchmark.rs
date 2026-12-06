@@ -1926,7 +1926,7 @@ fn write_generated_longitudinal_l2_change_events_inner_v2(
 ) -> Result<LongitudinalL2ChangeWriteReceiptV2> {
     let write_store = resolve_write_store(repo)?;
     let storage = LocalStorage::new(write_store.store_dir());
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
     let trust = longitudinal_trust_set()?;
     let event_store = write_store.event_store()?;
     let mut ingest = IngestBatchSession::begin(&event_store, write_store.worktree_root(), &trust)?;
@@ -2061,7 +2061,7 @@ fn write_generated_longitudinal_l2_change_events_inner_v1(
 )> {
     let write_store = resolve_write_store(repo)?;
     let storage = LocalStorage::new(write_store.store_dir());
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
     let trust = longitudinal_trust_set()?;
     let event_store = write_store.event_store()?;
     let mut ingest = IngestBatchSession::begin(&event_store, write_store.worktree_root(), &trust)?;
@@ -2542,7 +2542,7 @@ fn write_longitudinal_record_stream_v1(
 
     let write_store = resolve_write_store(repo)?;
     let storage = LocalStorage::new(write_store.store_dir());
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
     let content_store = ContentArtifacts::from_backend(write_store.backend());
     let trust = longitudinal_trust_set()?;
     let event_store = write_store.event_store()?;
@@ -3113,7 +3113,7 @@ pub(crate) fn stage_longitudinal_append_records_v1(
     let sequence = prepare_longitudinal_append_sequence_v1(repo, first_block)?;
     let write_store = resolve_write_store(repo)?;
     let storage = LocalStorage::new(write_store.store_dir());
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
     let content_store = ContentArtifacts::from_backend(write_store.backend());
     for content in &sequence.content {
         publish_content(&content_store, content)?;
