@@ -69,7 +69,7 @@ git-parity *args:
 git-bench *args:
     cargo +stable nextest run --features gix-parity --no-tests fail -E 'test(git_backend_microbench)' --no-capture {{ args }}
 
-# Test the real vendored SQLite build admission with kache; retain focused logs.
+# Test build admission for the published SQLite provider with kache; retain focused logs.
 [group('core')]
 sqlite-build-admission-test:
     python3 scripts/sqlite-build-admission.selftest.py

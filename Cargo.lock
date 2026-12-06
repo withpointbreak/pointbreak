@@ -1878,15 +1878,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
-name = "libsqlite3-sys"
-version = "0.38.1"
-dependencies = [
- "cc",
- "pkg-config",
- "vcpkg",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2196,9 +2187,9 @@ dependencies = [
  "gix-imara-diff",
  "heed3",
  "libc",
- "libsqlite3-sys",
  "mmdflux",
- "rusqlite",
+ "pointbreak-libsqlite3-sys",
+ "pointbreak-rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2213,6 +2204,30 @@ dependencies = [
  "unicode-width",
  "windows-sys",
  "zstd",
+]
+
+[[package]]
+name = "pointbreak-libsqlite3-sys"
+version = "0.38.1-pb.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bc772391d5e6fbba53c2465e75a3b780452aa2b9c572db0d5ec5a251081b06f"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
+name = "pointbreak-rusqlite"
+version = "0.40.1-pb.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0aeeb219a43fb2ce8ca28f91b994881d6565affc9228243849fa83aa9e7ee0cb"
+dependencies = [
+ "bitflags 2.11.1",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "pointbreak-libsqlite3-sys",
+ "smallvec",
 ]
 
 [[package]]
@@ -2337,19 +2352,6 @@ name = "regex-syntax"
 version = "0.8.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
-
-[[package]]
-name = "rusqlite"
-version = "0.40.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11438310b19e3109b6446c33d1ed5e889428cf2e278407bc7896bc4aaea43323"
-dependencies = [
- "bitflags 2.11.1",
- "fallible-iterator",
- "fallible-streaming-iterator",
- "libsqlite3-sys",
- "smallvec",
-]
 
 [[package]]
 name = "rustc_version"

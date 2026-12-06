@@ -21,8 +21,8 @@ use crate::canonical_hash::{canonical_json_bytes, sha256_bytes_hex};
 pub const QUALIFICATION_PLAN_SCHEMA_V1: &str = "pointbreak.qualification-plan.v1";
 pub const QUALIFICATION_EVIDENCE_SCHEMA_V1: &str = "pointbreak.qualification-evidence.v1";
 const BARRIER_SCHEMA_V1: &str = "pointbreak.qualification-process-barrier.v1";
-const RUSQLITE_BUILD_VERSION: &str = "0.40.1";
-const LIBSQLITE3_SYS_BUILD_VERSION: &str = "0.38.1";
+const RUSQLITE_BUILD_VERSION: &str = "0.40.1-pb.1";
+const LIBSQLITE3_SYS_BUILD_VERSION: &str = "0.38.1-pb.1";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,7 +44,7 @@ impl QualificationCandidateV1 {
     pub fn build_id(self, cargo_lock_sha256: &str) -> String {
         match self {
             Self::SqliteWal => format!(
-                "sqlite-wal:rusqlite-{RUSQLITE_BUILD_VERSION}:libsqlite3-sys-{LIBSQLITE3_SYS_BUILD_VERSION}:{cargo_lock_sha256}"
+                "sqlite-wal:pointbreak-rusqlite-{RUSQLITE_BUILD_VERSION}:pointbreak-libsqlite3-sys-{LIBSQLITE3_SYS_BUILD_VERSION}:{cargo_lock_sha256}"
             ),
             Self::BoundedSegments => {
                 format!(
@@ -2910,11 +2910,11 @@ mod tests {
         let lockfile = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"));
 
         assert_eq!(
-            locked_package_version(lockfile, "rusqlite"),
+            locked_package_version(lockfile, "pointbreak-rusqlite"),
             Some(RUSQLITE_BUILD_VERSION)
         );
         assert_eq!(
-            locked_package_version(lockfile, "libsqlite3-sys"),
+            locked_package_version(lockfile, "pointbreak-libsqlite3-sys"),
             Some(LIBSQLITE3_SYS_BUILD_VERSION)
         );
         assert_eq!(

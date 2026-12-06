@@ -29,7 +29,7 @@ after the applicable native readiness checks; never use an owner store.
 The corresponding `owned_*_entry` integration suites require this feature too.
 It does not change the platform restrictions on individual entries.
 
-The internal vendored SQLite dependency and its macOS/Windows private ABI remain
+The pinned SQLite provider and its macOS/Windows private ABI remain
 in the default dependency closure; disabling the command feature does not restore
 unmodified upstream SQLite. Rust and C compiler caches are supported as trusted
 build tools. For kache, use Cargo's `rustc-wrapper = "kache"` with `HOST_CC="kache cc"`,
@@ -41,7 +41,11 @@ external C/preprocessor flags and `SQLITE_*` environment overrides (including
 and C ABI checks are unchanged. `just sqlite-build-admission-test` exercises the
 actual build-script boundary with kache and rejected inputs, using this worktree's
 own target directory and retaining its logs.
-See `vendor/libsqlite3-sys/PATCH-NOTES.md` for the remaining native obligations.
+Pointbreak and its rusqlite wrapper resolve the same `pointbreak-libsqlite3-sys`
+package from crates.io. Cargo fetches the patched source as part of a normal
+locked build. Verify the release archive with `cargo package -p pointbreak --locked`.
+See the [provider patch notes](https://github.com/withpointbreak/rusqlite/blob/47065d8515209a4afa96f0bc9210d51a7d79d7ae/libsqlite3-sys/PATCH-NOTES.md)
+for the native changes and qualification obligations.
 
 | Change surface | Minimum local gate | Add when applicable | Expected outcome |
 | --- | --- | --- | --- |

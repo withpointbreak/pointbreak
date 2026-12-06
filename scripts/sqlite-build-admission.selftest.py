@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real SQLite build script with kache. Run: just sqlite-build-admission-test.
 
-Builds only libsqlite3-sys in this worktree's target. Keeps command logs, probe
+Builds only pointbreak-libsqlite3-sys in this worktree's target. Keeps command logs, probe
 outputs and result.json below target/sqlite-build-admission/<unique run>.
 Failures distinguish Cargo/tool setup from the expected private-ABI refusals.
 This is build-admission evidence, not Pointbreak/native ownership qualification.
@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VENDOR = ROOT / "vendor/libsqlite3-sys"
+PROVIDER = "pointbreak-libsqlite3-sys"
 
 
 def main():
@@ -26,7 +26,6 @@ def main():
     runs.mkdir(exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="run-", dir=runs))
     results = {"started": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-               "source_sha256": hashlib.sha256((VENDOR / "build.rs").read_bytes()).hexdigest(),
                "selftest_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                "cases": [], "passed": False}
     print(f"Retained build-admission evidence: {output}", flush=True)
@@ -44,25 +43,32 @@ def main():
         assert kache, "kache must be installed and on PATH"
         env = dict(os.environ, RUSTC_WRAPPER=kache, CC_KNOWN_WRAPPER_CUSTOM="kache")
         # Cargo still reads normal configuration; no cache disabling or target override.
-        meta, _ = run("metadata", ["cargo", "metadata", "--no-deps", "--format-version=1"], env)
-        assert meta.returncode == 0, "Cargo metadata failed"
-        assert Path(json.loads(meta.stdout)["target_directory"]).resolve() == target.resolve(), \
-            "use this worktree's own target directory"
         rustc, _ = run("host", ["rustc", "-vV"], env)
         assert rustc.returncode == 0, "rustc host query failed"
         host = next(line.removeprefix("host: ") for line in rustc.stdout.decode().splitlines()
                     if line.startswith("host: "))
+        meta, _ = run("metadata", ["cargo", "metadata", "--locked", "--format-version=1",
+                                   "--filter-platform", host], env)
+        assert meta.returncode == 0, "Cargo metadata failed"
+        metadata = json.loads(meta.stdout)
+        assert Path(metadata["target_directory"]).resolve() == target.resolve(), \
+            "use this worktree's own target directory"
+        provider, = [pkg for pkg in metadata["packages"] if pkg.get("links") == "sqlite3"]
+        assert provider["name"] == PROVIDER, "unexpected SQLite provider"
+        source = Path(provider["manifest_path"]).with_name("build.rs")
+        results.update(package_id=provider["id"], source_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
         windows = host.endswith("-pc-windows-msvc")
         assert windows or host.endswith("-apple-darwin"), "private ABI requires macOS or Windows MSVC"
         compiler = "cl" if windows else "cc"
         env.update(HOST_CC=f"kache {compiler}", HOST_CXX=f"kache {'cl' if windows else 'c++'}")
-        cargo_check = ["cargo", "check", "--locked", "-p", "libsqlite3-sys", "--message-format=json"]
+        cargo_check = ["cargo", "check", "--locked", "-p", PROVIDER, "--message-format=json"]
         built, text = run("cargo-check", cargo_check, env)
         assert built.returncode == 0, "configured kache Cargo check failed; see cargo-check logs"
         messages = [json.loads(line) for line in built.stdout.splitlines() if line.startswith(b"{")]
         artifact = next(m for m in messages if m.get("reason") == "compiler-artifact"
                         and m["target"]["kind"] == ["custom-build"]
-                        and Path(m["target"]["src_path"]).resolve() == VENDOR / "build.rs")
+                        and m["package_id"] == provider["id"]
+                        and Path(m["target"]["src_path"]).resolve() == source.resolve())
         features = artifact["features"]
         assert {"pointbreak-private-abi", "bundled", "bundled_bindings"} <= set(features)
         script = Path(artifact.get("executable") or artifact["filenames"][0])
@@ -81,7 +87,9 @@ def main():
             # without changing compiler arguments or disabling either cache.
             if refusal:
                 case_env["HOST_CC"] += " "
-            completed, text = run(name, cargo_check, case_env)
+            # Cargo hides successful registry dependency warnings at normal verbosity.
+            args = cargo_check if refusal else [*cargo_check, "-vv"]
+            completed, text = run(name, args, case_env)
             if refusal:
                 assert completed.returncode != 0 and refusal in text, \
                     f"{name}: expected the SQLite guard diagnostic {refusal!r}; see retained logs"

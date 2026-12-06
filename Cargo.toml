@@ -102,9 +102,10 @@ gix = { version = "0.85.0", default-features = false, features = [
 ], optional = true }
 gix-imara-diff = { version = "0.2.3", default-features = false, features = ["unified_diff"], optional = true }
 libc = "0.2"
-libsqlite3-sys = { version = "=0.38.1", features = ["bundled"] }
+# The published wrapper pins this same native provider.
+libsqlite3-sys = { package = "pointbreak-libsqlite3-sys", version = "=0.38.1-pb.1", features = ["bundled"] }
 mmdflux = { version = "2.6", default-features = false }
-rusqlite = { version = "0.40.1", default-features = false, features = ["backup", "bundled", "limits"] }
+rusqlite = { package = "pointbreak-rusqlite", version = "=0.40.1-pb.1", default-features = false, features = ["backup", "bundled", "limits"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -124,8 +125,8 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 ctor = "0.2"
 ed25519-dalek = "2"
 libc = "0.2"
-libsqlite3-sys = { version = "=0.38.1", features = ["bundled"] }
-rusqlite = { version = "0.40.1", default-features = false, features = ["backup", "bundled", "limits"] }
+libsqlite3-sys = { package = "pointbreak-libsqlite3-sys", version = "=0.38.1-pb.1", features = ["bundled"] }
+rusqlite = { package = "pointbreak-rusqlite", version = "=0.40.1-pb.1", default-features = false, features = ["backup", "bundled", "limits"] }
 sha2 = "0.10"
 tempfile = "3"
 zstd = { version = "0.13.4", default-features = false }
@@ -135,15 +136,11 @@ zstd = { version = "0.13.4", default-features = false }
 # variable/type debuginfo to cut codegen + link + PDB time (bigger on Windows).
 debug = "line-tables-only"
 
-# Keep the direct and rusqlite native dependency on one pinned provider.
-[patch.crates-io]
-libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
-libsqlite3-sys = { version = "=0.38.1", features = ["bundled", "pointbreak-private-abi"] }
+libsqlite3-sys = { package = "pointbreak-libsqlite3-sys", version = "=0.38.1-pb.1", features = ["bundled", "pointbreak-private-abi"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
-libsqlite3-sys = { version = "=0.38.1", features = ["bundled", "pointbreak-private-abi"] }
+libsqlite3-sys = { package = "pointbreak-libsqlite3-sys", version = "=0.38.1-pb.1", features = ["bundled", "pointbreak-private-abi"] }

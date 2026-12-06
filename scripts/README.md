@@ -24,7 +24,7 @@ help, or an owning workflow says to do so.
 
 `just sqlite-build-admission-test` runs `sqlite-build-admission.selftest.py` with
 installed Cargo, Rust and kache on a supported native host. It builds only the
-vendored libsqlite3-sys package through Cargo with wrapped C compilation and
+locked pointbreak-libsqlite3-sys package through Cargo with wrapped C compilation and
 rejected configuration/argument inputs. Negative probes change the cc-tracked
 `HOST_CC` spelling with trailing whitespace (which cc trims) to require ordinary
 build-script invalidation. The test does not bypass kache's build-script launcher
