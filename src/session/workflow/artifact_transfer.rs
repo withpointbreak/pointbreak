@@ -217,7 +217,7 @@ pub fn import_artifact(options: ImportArtifactOptions) -> Result<ImportArtifactR
     // The dir layout + `.git/info/exclude` are a worktree/file concern with no
     // non-file analogue, so landing prep stays on `LocalStorage`; the content
     // I/O below flows through the resolved backend handle.
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
 
     let content = ContentArtifacts::from_backend(write_store.backend());
     let outcome = match &options.artifact.locator {

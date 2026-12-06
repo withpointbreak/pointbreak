@@ -294,7 +294,7 @@ fn write_validation_check_event(input: ValidationWriteInput) -> Result<Validatio
     let worktree_root = write_store.worktree_root();
     let store_dir = write_store.store_dir();
     let storage = LocalStorage::new(store_dir);
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
 
     let event_store = write_store.event_store()?;
     let track_id = validated_track_id(input.track.as_deref().ok_or_else(|| {

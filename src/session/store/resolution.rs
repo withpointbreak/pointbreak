@@ -507,7 +507,8 @@ pub(crate) fn resolve_change_write_store(repo: impl AsRef<Path>) -> Result<Write
 /// Prepare the resolved write landing: ensure the store directory layout on the
 /// *write* store dir while keeping the generated `.pointbreak/.gitignore` anchored on
 /// the worktree root. Delegates to the shared `prepare_store_writer_at` body, so
-/// write workflows can never drift on which paths are covered.
+/// write workflows can never drift on which paths are covered. Keep the returned guard
+/// alive through all artifact writes and event appends for this operation.
 pub(crate) fn prepare_write_landing(
     write_store: &WriteStore,
     storage: &LocalStorage,
@@ -1514,7 +1515,7 @@ mod tests {
         let write = resolve_write_store(repo.path()).unwrap();
         let storage = LocalStorage::new(write.store_dir());
 
-        prepare_write_landing(&write, &storage).unwrap();
+        drop(prepare_write_landing(&write, &storage).unwrap());
 
         assert!(write.store_dir().join("events").is_dir());
         assert!(write.store_dir().join("artifacts/objects").is_dir());

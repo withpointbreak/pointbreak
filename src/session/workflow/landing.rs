@@ -347,7 +347,7 @@ fn land_commit_with_hooks(
     let write_store = resolve_change_write_store(&options.repo)?;
     let worktree_root = write_store.worktree_root();
     let storage = LocalStorage::new(write_store.store_dir());
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
 
     before_publication();
     // Re-read the exact graph/artifact and resolve the original candidate spelling

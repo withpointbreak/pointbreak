@@ -25,6 +25,7 @@ struct StoreAuthorityLockState {
     _hold_recorder: Option<InteractionPhysicalLockHoldRecorderV1>,
 }
 
+#[must_use = "retain store authority through the final mutation"]
 #[derive(Debug)]
 pub(crate) struct StoreAuthorityLock {
     _state: Arc<StoreAuthorityLockState>,

@@ -128,7 +128,7 @@ pub fn respond_input_request(
     let worktree_root = write_store.worktree_root();
     let store_dir = write_store.store_dir();
     let storage = LocalStorage::new(store_dir);
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
 
     // The write half lands in the resolved write store (the clone-local store in
     // linked mode).

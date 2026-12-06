@@ -343,7 +343,10 @@ mod tests {
         let paths = RepositoryPaths::resolve(repo.path()).unwrap();
         let storage = LocalStorage::new(paths.worktree_store());
 
-        prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root()).unwrap();
+        drop(
+            prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root())
+                .unwrap(),
+        );
 
         assert!(paths.worktree_store().join("events").is_dir());
         assert!(paths.worktree_store().join("artifacts/notes").is_dir());
@@ -383,7 +386,10 @@ mod tests {
         )
         .unwrap();
 
-        prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root()).unwrap();
+        drop(
+            prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root())
+                .unwrap(),
+        );
 
         // Assert the FULL file body: pre-existing content survives verbatim, the
         // missing trailing newline is normalized, and the canonical lines follow.
@@ -401,7 +407,10 @@ mod tests {
         let paths = RepositoryPaths::resolve(repo.path()).unwrap();
         let storage = LocalStorage::new(paths.worktree_store());
 
-        prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root()).unwrap();
+        drop(
+            prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root())
+                .unwrap(),
+        );
 
         // The store dir and every private .local.json override are ignored…
         let ignored = git_paths_are_ignored(
@@ -438,7 +447,7 @@ mod tests {
         let store_dir = repo.path().join(".git/pointbreak");
         let storage = LocalStorage::new(&store_dir);
 
-        prepare_store_writer_at(&storage, &store_dir, repo.path()).unwrap();
+        drop(prepare_store_writer_at(&storage, &store_dir, repo.path()).unwrap());
 
         assert!(store_dir.join("events").is_dir());
         assert!(
@@ -459,8 +468,14 @@ mod tests {
 
         // The probe reads the pre-append ignore state, so a second run must see the
         // now-covered probes as already-ignored and append nothing.
-        prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root()).unwrap();
-        prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root()).unwrap();
+        drop(
+            prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root())
+                .unwrap(),
+        );
+        drop(
+            prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root())
+                .unwrap(),
+        );
 
         let body = fs::read_to_string(repo.path().join(".pointbreak/.gitignore")).unwrap();
         for line in ["data/", "*.local.json"] {
@@ -688,7 +703,10 @@ mod tests {
         fs::write(&temp, "in flight").unwrap();
         let storage = LocalStorage::new(paths.worktree_store());
 
-        prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root()).unwrap();
+        drop(
+            prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root())
+                .unwrap(),
+        );
 
         assert_eq!(fs::read_to_string(temp).unwrap(), "in flight");
     }
@@ -899,7 +917,10 @@ mod tests {
         std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
         let paths = RepositoryPaths::from_worktree_root(alias);
         let storage = LocalStorage::new(paths.worktree_store());
-        prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root()).unwrap();
+        drop(
+            prepare_store_writer_at(&storage, paths.worktree_store(), paths.worktree_root())
+                .unwrap(),
+        );
         assert!(paths.worktree_store().join("events").is_dir());
         assert_eq!(
             fs::read(paths.gitignore()).unwrap(),
@@ -923,7 +944,7 @@ mod tests {
                 external.path().to_path_buf()
             };
             let storage = LocalStorage::new(&store);
-            prepare_store_writer_at(&storage, &store, paths.worktree_root()).unwrap();
+            drop(prepare_store_writer_at(&storage, &store, paths.worktree_root()).unwrap());
             assert!(external.path().join("events").is_dir());
             assert!(external.path().join("artifacts/objects").is_dir());
             assert_eq!(paths.gitignore().exists(), inside_config);

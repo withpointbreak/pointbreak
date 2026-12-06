@@ -2743,6 +2743,45 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_observation_and_import_hold_authority_during_body_publication() {
+        use crate::session::store::backend::LocalContentStore;
+        use crate::session::{ObservationAddOptions, record_observation};
+
+        let origin = modified_repo();
+        let captured = capture_review(CaptureOptions::new(origin.path())).unwrap();
+        LocalContentStore::check_authority_during_put(|| {
+            record_observation(
+                ObservationAddOptions::new(origin.path())
+                    .with_revision_id(captured.revision_id.clone())
+                    .with_track("agent:review")
+                    .with_title("Body publication")
+                    .with_body("x".repeat(crate::session::body_artifact::BODY_INLINE_LIMIT + 1)),
+            )
+            .unwrap()
+        });
+        let events = EventStore::open(resolved_store_dir(origin.path()))
+            .list_events()
+            .unwrap();
+        let body = referenced_artifacts(&events)
+            .unwrap()
+            .into_iter()
+            .find(|artifact| artifact.kind() == ArtifactKind::Body)
+            .unwrap();
+        let bytes = export_artifact(origin.path(), &body).unwrap();
+        let destination = one_commit_repo();
+        let imported = LocalContentStore::check_authority_during_put(|| {
+            import_artifact(ImportArtifactOptions::new(
+                destination.path(),
+                body.clone(),
+                bytes.clone(),
+            ))
+            .unwrap()
+        });
+        assert_eq!(imported.outcome, ImportArtifactOutcome::Created);
+        assert_eq!(export_artifact(destination.path(), &body).unwrap(), bytes);
+    }
+
+    #[test]
     fn independent_worktree_object_artifacts_dedup_on_import() {
         // Two independent stores capture the same range (byte-identical v2
         // artifacts). Importing one's artifact into the other is a no-op Existing,

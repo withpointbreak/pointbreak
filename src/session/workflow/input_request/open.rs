@@ -175,7 +175,7 @@ pub fn open_input_request(options: InputRequestOpenOptions) -> Result<InputReque
     let worktree_root = write_store.worktree_root();
     let store_dir = write_store.store_dir();
     let storage = LocalStorage::new(store_dir);
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
 
     // Validation/derivation reads resolve the writer-visible union (linked store
     // ∪ unsynced local events) so a request opened in a linked checkout validates

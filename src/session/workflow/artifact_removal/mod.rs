@@ -136,7 +136,7 @@ pub fn remove_content(options: RemoveOptions) -> Result<RemoveResult> {
     let worktree_root = write_store.worktree_root().to_path_buf();
     let store_dir = write_store.store_dir().to_path_buf();
     let storage = LocalStorage::new(&store_dir);
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
     let event_store = write_store.event_store()?;
 
     // Resolve the selector to content hashes from the event log + git

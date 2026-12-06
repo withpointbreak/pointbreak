@@ -241,7 +241,7 @@ pub fn record_observation(options: ObservationAddOptions) -> Result<ObservationA
     };
     let writer = writer_from_options(write_store.worktree_root(), options.actor_id.as_ref());
     let storage = LocalStorage::new(write_store.store_dir());
-    prepare_write_landing(&write_store, &storage)?;
+    let _authority = prepare_write_landing(&write_store, &storage)?;
     let event_store = write_store.event_store()?;
     let prepared =
         PreparedObservation::new(&options, title, target, &resolved.revision_id, &writer)?;
