@@ -608,3 +608,79 @@ fn shore_diff_light_and_named_colored_output_strips_to_plain() {
         );
     }
 }
+
+/// Render the captured revision as plain unified diff text.
+fn plain_diff(path: &Path) -> String {
+    let output = pointbreak(["diff", "--repo", path.to_str().unwrap(), "--color", "never"]);
+    assert!(output.status.success(), "stderr:\n{}", err_text(&output));
+    out_text(&output)
+}
+
+#[test]
+fn capture_keeps_a_removed_line_that_starts_with_double_dash() {
+    // A removed source line `-- old comment` appears in the patch as
+    // `--- old comment`; it is a hunk row, not an old-file header.
+    let repo = GitRepo::new();
+    repo.write("q.sql", "select 1;\n-- old comment\nselect 2;\nselect 3;\n");
+    repo.commit_all("base");
+    repo.write("q.sql", "select 1;\nselect 2;\nselect 3;\n");
+    capture(repo.path());
+
+    let patch = plain_diff(repo.path());
+    assert!(patch.contains("@@ -1,4 +1,3 @@"), "patch:\n{patch}");
+    assert!(
+        patch.contains("\n--- old comment\n"),
+        "removed row must survive capture:\n{patch}"
+    );
+    assert!(
+        patch.contains("--- a/q.sql\n+++ b/q.sql\n"),
+        "patch:\n{patch}"
+    );
+
+    // The rendered diff is a faithful patch: it reverts cleanly onto the edit.
+    repo.write("change.diff", &patch);
+    repo.git(["apply", "--check", "-R", "change.diff"]);
+}
+
+#[test]
+fn capture_accepts_an_added_line_that_starts_with_double_plus() {
+    // An added source line `++ odd` appears in the patch as `+++ odd`; treating
+    // it as a new-file header used to fail capture with a missing patch entry.
+    let repo = GitRepo::new();
+    repo.write("q.sql", "select 1;\nselect 2;\n");
+    repo.commit_all("base");
+    repo.write("q.sql", "select 1;\n++ odd\nselect 2;\n");
+    capture(repo.path());
+
+    let patch = plain_diff(repo.path());
+    assert!(patch.contains("@@ -1,2 +1,3 @@"), "patch:\n{patch}");
+    assert!(
+        patch.contains("\n+++ odd\n"),
+        "added row must survive capture:\n{patch}"
+    );
+    assert!(
+        patch.contains("--- a/q.sql\n+++ b/q.sql\n"),
+        "patch:\n{patch}"
+    );
+
+    repo.write("change.diff", &patch);
+    repo.git(["apply", "--check", "-R", "change.diff"]);
+}
+
+#[test]
+fn removing_different_double_dash_lines_captures_distinct_revisions() {
+    // Revision identity hashes every captured row. When `--- …` rows were
+    // dropped, deleting two different comment lines collapsed to one object.
+    let revision_for = |removed: &str| {
+        let repo = GitRepo::new();
+        repo.write("q.sql", format!("select 1;\n{removed}\nselect 2;\n"));
+        repo.commit_all("base");
+        repo.write("q.sql", "select 1;\nselect 2;\n");
+        capture(repo.path())
+    };
+    let first = revision_for("-- first comment");
+    let second = revision_for("-- second comment");
+    let first_id = first["revision"]["objectId"].clone();
+    assert!(!first_id.is_null(), "capture document: {first}");
+    assert_ne!(first_id, second["revision"]["objectId"]);
+}
