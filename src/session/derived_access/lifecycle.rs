@@ -2480,7 +2480,23 @@ fn validate_wal_shape_with_hook(
             continue;
         }
         read.map_err(|error| derived_read_error(&path, "read WAL header", error))?;
-        return validate_wal_header(length, &header);
+        let Some(frame_size) = validate_wal_header(length, &header)? else {
+            return Ok(());
+        };
+        if (length - 32).is_multiple_of(frame_size) {
+            return Ok(());
+        }
+        // SQLite writes a frame's header and page separately, so a live writer
+        // can leave a partial last frame for a moment. Only one that stays
+        // partial fails validation.
+        if attempt + 1 == WAL_OBSERVATION_ATTEMPTS {
+            return Err(LifecycleError::Validation(format!(
+                "SQLite WAL length {length} is not an integral number of {frame_size}-byte frames"
+            )));
+        }
+        drop(file);
+        hook(WalObservationBoundary::BeforeRetry);
+        std::thread::sleep(WAL_OBSERVATION_RETRY_DELAY);
     }
     unreachable!("the final WAL observation returns success or an error")
 }
@@ -2497,9 +2513,10 @@ fn derived_read_error(
     }
 }
 
-fn validate_wal_header(length: u64, header: &[u8; 32]) -> Result<(), LifecycleError> {
+/// The frame size that a WAL header declares, or `None` for an empty WAL.
+fn validate_wal_header(length: u64, header: &[u8; 32]) -> Result<Option<u64>, LifecycleError> {
     if length == 0 {
-        return Ok(());
+        return Ok(None);
     }
     if length < 32 {
         return Err(LifecycleError::Validation(format!(
@@ -2524,13 +2541,7 @@ fn validate_wal_header(length: u64, header: &[u8; 32]) -> Result<(), LifecycleEr
             "SQLite WAL has invalid page size {page_size}"
         )));
     }
-    let frame_size = page_size + 24;
-    if !(length - 32).is_multiple_of(frame_size) {
-        return Err(LifecycleError::Validation(format!(
-            "SQLite WAL length {length} is not an integral number of {frame_size}-byte frames"
-        )));
-    }
-    Ok(())
+    Ok(Some(page_size + 24))
 }
 
 /// Classify a generation error for an observation-class caller: the same
@@ -4915,6 +4926,32 @@ mod tests {
         .unwrap_err();
         assert_eq!(observations, 2);
         assert!(matches!(error, LifecycleError::Validation(_)), "{error}");
+    }
+
+    /// SQLite writes a frame's header and its page separately, so a look between
+    /// the two writes finds a length that ends inside a frame and does not move
+    /// while it is observed. That is a writer at work, not corruption.
+    #[test]
+    fn wal_validation_reobserves_a_frame_that_is_still_being_written() {
+        let temp = wal_validation_fixture();
+        let wal = temp.path().join("cursor.sqlite3-wal");
+        let mut frame_header_only = wal_test_header().to_vec();
+        frame_header_only.resize(32 + 24, 0);
+        fs::write(&wal, frame_header_only).unwrap();
+        let mut retries = 0;
+        validate_wal_shape_with_hook(temp.path(), |boundary| {
+            if boundary == WalObservationBoundary::BeforeRetry {
+                retries += 1;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&wal)
+                    .unwrap()
+                    .set_len(32 + 24 + 4096)
+                    .unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(retries, 1);
     }
 
     #[test]
