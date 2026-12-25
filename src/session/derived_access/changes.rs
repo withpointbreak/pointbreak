@@ -2854,7 +2854,17 @@ mod tests {
             summary: Option<&str>,
             suffix: &str,
         ) -> ShoreEvent {
-            let event = ShoreEvent::new(
+            let event = Self::duplicate_proposal_event(revision, summary, suffix);
+            self.record(event.clone());
+            event
+        }
+
+        fn duplicate_proposal_event(
+            revision: &RevisionRefV1,
+            summary: Option<&str>,
+            suffix: &str,
+        ) -> ShoreEvent {
+            ShoreEvent::new(
                 EventType::WorkObjectProposed,
                 format!("fixture:duplicate-proposal:{suffix}"),
                 EventTarget::for_revision(
@@ -2879,9 +2889,7 @@ mod tests {
                 },
                 "2026-08-10T02:03:01Z",
             )
-            .expect("build duplicate proposal event");
-            self.record(event.clone());
-            event
+            .expect("build duplicate proposal event")
         }
 
         fn append_inline_signed_review_initialized(
@@ -6423,10 +6431,15 @@ mod tests {
         {
             let _held = StoreWriterLock::acquire(conflicting._temp.path())
                 .expect("hold the derived writer lock");
-            conflicting.append_duplicate_proposal(
-                &conflict.revision,
-                Some("present"),
-                "after-conflict",
+            // Append directly: `record` waits for the background worker, and a
+            // worker the read above requested is parked at the test gate.
+            record_fixture_event(
+                &conflicting.store,
+                ActiveChangeFixture::duplicate_proposal_event(
+                    &conflict.revision,
+                    Some("present"),
+                    "after-conflict",
+                ),
             );
         }
         let later = conflicting.append_unrelated_acknowledged("after-busy-recovery");
