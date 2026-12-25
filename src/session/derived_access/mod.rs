@@ -15,6 +15,7 @@ pub(crate) mod changes;
 #[cfg(any(test, feature = "bench"))]
 pub(crate) mod checkpoint;
 pub(crate) mod cursor;
+pub(crate) mod deferred;
 pub(crate) mod detail_reads;
 #[cfg(any(target_os = "macos", windows))]
 pub(in crate::session) mod enrolled;
