@@ -1535,19 +1535,35 @@ mod tests {
     fn deferred_receipts_past_the_bound_degrade_without_losing_truth() {
         let root = TempDir::new().unwrap();
         let truth = EventStore::open(root.path());
+        let settled = event(0);
+        truth.record_event_once(&settled).unwrap();
         let lifecycle = active_product_lifecycle(&root);
         lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
         let coordinator = DerivedWriteCoordinator::new(lifecycle.clone()).unwrap();
         let held = StoreWriterLock::acquire(root.path()).unwrap();
         let bound = deferred::MAX_DEFERRED_RECEIPTS_PER_STORE;
-        for index in 0..=bound {
+        for index in 1..=bound + 1 {
+            if index > bound {
+                // A retry retains nothing, so the full bound must not refuse
+                // it, whether its receipt is deferred or already settled.
+                for known in [&settled, &event(1)] {
+                    let ack = coordinator
+                        .record_event_once_acknowledged(known, || truth.record_event_once(known))
+                        .unwrap();
+                    assert_eq!(ack.outcome, EventWriteOutcome::Existing);
+                    assert_eq!(
+                        DerivedWriteMode::load(&coordinator.mode),
+                        DerivedWriteMode::AdmissionEligible
+                    );
+                }
+            }
             let ack = coordinator
                 .record_event_once_acknowledged(&event(index), || {
                     truth.record_event_once(&event(index))
                 })
                 .unwrap();
             assert_eq!(ack.outcome, EventWriteOutcome::Created);
-            let expected = if index < bound {
+            let expected = if index <= bound {
                 DEFERRED_RECEIPT_DIAGNOSTIC_CODE
             } else {
                 "derived_access_generation_unavailable"
@@ -1560,7 +1576,7 @@ mod tests {
         );
         drop(held);
         drop(coordinator);
-        assert_eq!(truth.list_events().unwrap().len(), bound + 1);
+        assert_eq!(truth.list_events().unwrap().len(), bound + 2);
         assert_eq!(
             lifecycle.status_read_only().unwrap().availability,
             DerivedAccessAvailability::RebuildRequired

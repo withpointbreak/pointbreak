@@ -1488,14 +1488,6 @@ impl DerivedAccessLifecycle {
         {
             *guard = None;
         }
-        if guard
-            .as_ref()
-            .is_some_and(|entry| entry.receipts.len() >= deferred::MAX_DEFERRED_RECEIPTS_PER_STORE)
-        {
-            return Err(LifecycleError::RebuildRequired(
-                "deferred derived receipt budget is exhausted".to_owned(),
-            ));
-        }
         let pending_receipts = guard
             .as_ref()
             .map_or(&[][..], |entry| entry.receipts.as_slice());

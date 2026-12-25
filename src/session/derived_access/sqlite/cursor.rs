@@ -28,6 +28,7 @@ use crate::session::derived_access::cursor::{
     AppendResolution, CursorDelta, CursorIntent, CursorReceipt, DeferredCursorReceipt,
     DeferredPublication, RecoveryResolution, TruthAuthoritySnapshot, TruthCursor, TruthHead,
 };
+use crate::session::derived_access::deferred::MAX_DEFERRED_RECEIPTS_PER_STORE;
 use crate::session::derived_access::layout::DerivedStorageLayout;
 use crate::session::derived_access::{QualificationJournalCursor, QualificationLocalJournal};
 use crate::session::event::ShoreEvent;
@@ -1098,6 +1099,13 @@ impl SqliteCursorLedger {
             Some(deferred) => Some(deferred.receipt.clone()),
             None => receipt_for_key(&connection, &journal, &event.idempotency_key)?,
         };
+        // Only a record that needs another receipt counts against the bound; a
+        // retry retains nothing.
+        if existing_receipt.is_none() && pending.len() >= MAX_DEFERRED_RECEIPTS_PER_STORE {
+            return Err(CursorLedgerError::AuthorityTransition(
+                "deferred derived receipt budget is exhausted".to_owned(),
+            ));
+        }
         let publication = publish().map_err(|error| CursorLedgerError::Truth(error.to_string()))?;
         if let Some(receipt) = existing_receipt {
             if matches!(publication, EventWriteOutcome::Created) {
