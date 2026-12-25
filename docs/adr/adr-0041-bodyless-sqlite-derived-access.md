@@ -283,6 +283,36 @@ retained-scale run was required. The rollout contract is
 integration/readiness hashes. No authoritative truth migration, production-store rewrite, body persistence,
 or broad substrate seam is authorized by activation.
 
+## Amendment: A Busy Writer Lock Is Not an Authority Gap (2026-12-25)
+
+Issue #769 showed that one `Busy` derived writer lock during a governed append made the writer
+coordinator permanently loose: the event published without a receipt, the next read proved `Changed`,
+and an activated store stayed `rebuild_required` until an explicit rebuild, with nothing in
+`store derived status` naming the cause. The usual lock holder is a maintenance pass, in the same process
+or in another one such as an Inspector.
+
+The writer now treats the lock as transient:
+
+- A coordinator may wait at most 100 ms for the lock over its whole lifetime, its drop included. An attempt
+  that does not wait is always allowed.
+- A holder that outlasts the admission share still lets truth publish at once. The writer proves the same
+  single-carrier transition the admitted path proves (`begin/finish_created_transition` around the
+  publication, anchored at the ledger's bound authority stamp or the last retained receipt) and retains
+  the receipt in the process (`src/session/derived_access/deferred.rs`, at most 64 per store).
+- The same append then tries to settle the receipt while its caller still holds store authority, so another
+  process cannot append between publication and settlement. Otherwise the next holder of the writer lock in
+  that process settles it before proving authority (`open_current_for_write_locked`).
+
+Truth is never published twice, and no settlement path folds the full history. A receipt that cannot be
+proven, that exceeds the bound, or that is lost when its process exits leaves the same authority gap a
+loose publication always left. Reads stay fail-closed until settlement.
+
+`store derived status` now names the change-check mechanism and the recorded versus observed authority
+behind a `rebuild_required` verdict and always carries a diagnostic for it. The
+`projection_rebuild_required` failure text names `store derived rebuild` and the
+`POINTBREAK_DERIVED_ACCESS=off` interim. This amendment adds no automatic rebuild: replacing a generation
+after a real gap remains an explicit operation.
+
 ## Amendment: Change-Cohort Rebuild and Contextual Readers (2026-08-06)
 
 [ADR-0042](./adr-0042-stable-changes-exact-revisions-and-explicit-activation.md) adds capability

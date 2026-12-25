@@ -5,30 +5,38 @@
 //! publication, receipt finalization, and catch-up. Construction does not sample
 //! generation availability. `DegradedLoose` deliberately bypasses all derived
 //! work and invokes the authoritative publisher exactly once. Missing, stale,
-//! corrupt, busy, or ambiguous derived state at publication selects the latter
+//! corrupt, or ambiguous derived state at publication selects the latter
 //! state; it cannot make an otherwise valid loose write unavailable.
 //!
+//! A busy derived writer lock is transient, not degradation. Each coordinator
+//! may wait for it for a small total budget over its lifetime. A lock that
+//! stays held longer still lets truth publish, but through a deferred receipt
+//! (see `deferred`). The same append tries to settle that receipt as soon as
+//! its record is published, while its caller still holds store authority, so
+//! another process cannot append in between. Otherwise the next holder of the
+//! writer lock in this process settles it. A receipt that outlives neither is
+//! an authority gap that only a rebuild closes.
+//!
 //! An eligible coordinator may transition to degraded before truth publication
-//! if admission fails, or after publication if receipt
+//! if admission fails for any other reason, or after publication if receipt
 //! finalization fails. It never transitions in the other direction: rebuilding
 //! and admitting a new immutable generation requires a fresh coordinator.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-#[cfg(any(test, feature = "longitudinal-counting"))]
 use std::thread;
-#[cfg(any(test, feature = "longitudinal-counting"))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::cursor::AppendResolution;
+use super::cursor::{AppendResolution, DeferredPublication};
+use super::deferred;
 use super::interaction::{RECOVERY_ACTION, claim_unavailable_hint};
 use super::lifecycle::DerivedAccessLifecycle;
 #[cfg(any(test, feature = "longitudinal-counting"))]
 use super::product_contract::DerivedAccessAvailability;
-use super::sqlite::{AppendCrashPoint, StoreWriterLock};
+use super::sqlite::{AppendCrashPoint, StoreWriterLock, WriterLockError};
 #[cfg(any(test, feature = "longitudinal-counting"))]
 use crate::bench_support::longitudinal::{
     LongitudinalDerivedAccessPhaseV1 as Phase, enter_derived_access_phase_v1,
@@ -42,10 +50,21 @@ use crate::session::{
 
 const MAX_DIAGNOSTICS: usize = 8;
 const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 512;
+/// Total time one coordinator may spend waiting for a busy derived writer lock
+/// over its lifetime, its drop included. An attempt without waiting is always
+/// allowed.
+const LOCK_WAIT_BUDGET: Duration = Duration::from_millis(100);
+/// Admission leaves this much of the budget for settling the receipt it is
+/// about to defer.
+const ADMISSION_RESERVE: Duration = Duration::from_millis(50);
+/// Settlement after publication leaves this much for the coordinator's drop.
+const SETTLEMENT_RESERVE: Duration = Duration::from_millis(25);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 #[cfg(any(test, feature = "longitudinal-counting"))]
 const QUALIFICATION_WRITER_ATTEMPTS: usize = 32;
 #[cfg(any(test, feature = "longitudinal-counting"))]
 const QUALIFICATION_WRITER_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+pub(crate) const DEFERRED_RECEIPT_DIAGNOSTIC_CODE: &str = "derived_access_receipt_deferred";
 static ATTEMPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static PROCESS_DIAGNOSTICS: OnceLock<Mutex<VecDeque<DerivedWriteDiagnostic>>> = OnceLock::new();
 
@@ -88,6 +107,8 @@ pub(crate) struct DerivedWriteCoordinator {
     mode: AtomicU8,
     process_hint: Mutex<DerivedWriteDiagnostic>,
     diagnostics: Mutex<VecDeque<DerivedWriteDiagnostic>>,
+    /// Nanoseconds of [`LOCK_WAIT_BUDGET`] already spent.
+    lock_wait_spent: AtomicU64,
 }
 
 impl DerivedWriteCoordinator {
@@ -102,6 +123,7 @@ impl DerivedWriteCoordinator {
                 "no usable derived generation is current",
             )),
             diagnostics: Mutex::new(VecDeque::new()),
+            lock_wait_spent: AtomicU64::new(0),
         })
     }
 
@@ -132,6 +154,7 @@ impl DerivedWriteCoordinator {
                 "no usable derived generation is current",
             )),
             diagnostics: Mutex::new(VecDeque::new()),
+            lock_wait_spent: AtomicU64::new(0),
         })
     }
 
@@ -143,6 +166,7 @@ impl DerivedWriteCoordinator {
             mode: AtomicU8::new(DerivedWriteMode::DegradedLoose as u8),
             process_hint: Mutex::new(process_hint.clone()),
             diagnostics: Mutex::new(VecDeque::new()),
+            lock_wait_spent: AtomicU64::new(0),
         };
         coordinator.push_diagnostic(process_hint);
         coordinator
@@ -254,8 +278,13 @@ impl DerivedWriteCoordinator {
             .lifecycle
             .as_ref()
             .expect("governed derived writes retain their admitted lifecycle");
-        let writer_lock = match StoreWriterLock::try_acquire(&self.store_root) {
+        let writer_lock = match self.acquire_writer_lock(ADMISSION_RESERVE) {
             Ok(lock) => lock,
+            Err(WriterLockError::Busy) => {
+                #[cfg(any(test, feature = "longitudinal-counting"))]
+                drop(admission_phase);
+                return self.publish_deferred(event, publish, catch_up);
+            }
             Err(error) => {
                 let diagnostic = self.record_unavailable(&error.to_string());
                 return self.publish_unavailable(publish, diagnostic);
@@ -411,6 +440,162 @@ impl DerivedWriteCoordinator {
         #[cfg(any(test, feature = "longitudinal-counting"))]
         drop(response_phase);
         Ok(acknowledgement)
+    }
+
+    /// Acquire the derived writer lock, waiting for a busy holder only while
+    /// more than `reserve` of this coordinator's lifetime budget is left.
+    fn acquire_writer_lock(
+        &self,
+        reserve: Duration,
+    ) -> std::result::Result<StoreWriterLock, WriterLockError> {
+        loop {
+            match StoreWriterLock::try_acquire(&self.store_root) {
+                Err(WriterLockError::Busy) => {}
+                result => return result,
+            }
+            let spent = Duration::from_nanos(self.lock_wait_spent.load(Ordering::Relaxed));
+            let available = LOCK_WAIT_BUDGET
+                .saturating_sub(reserve)
+                .saturating_sub(spent);
+            if available.is_zero() {
+                return Err(WriterLockError::Busy);
+            }
+            let waiting = Instant::now();
+            thread::sleep(available.min(LOCK_RETRY_INTERVAL));
+            let waited = u64::try_from(waiting.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.lock_wait_spent.fetch_add(waited, Ordering::Relaxed);
+        }
+    }
+
+    /// Publish truth while the derived writer lock stays held elsewhere,
+    /// retaining a proven receipt, then try to settle it at once. Truth is
+    /// published at most once; when the receipt cannot be proven the write
+    /// degrades exactly as an unadmitted loose publication does.
+    fn publish_deferred(
+        &self,
+        event: &ShoreEvent,
+        publish: impl FnOnce() -> Result<EventWriteOutcome>,
+        catch_up: impl FnOnce(&super::service::DerivedAccessService) -> std::result::Result<(), String>,
+    ) -> Result<EventWriteAcknowledgement> {
+        let lifecycle = self
+            .lifecycle
+            .as_ref()
+            .expect("governed derived writes retain their admitted lifecycle");
+        let attempt_token = next_attempt_token(event);
+        let publication = Cell::new(None);
+        let publish_error = RefCell::new(None);
+        let mut publish = Some(publish);
+        let deferred = lifecycle.publish_deferred_for_write(event, &attempt_token, || {
+            let publish = publish
+                .take()
+                .expect("authoritative publisher is invoked at most once");
+            publish()
+                .inspect(|outcome| publication.set(Some(*outcome)))
+                .map_err(|error| {
+                    let message = error.to_string();
+                    *publish_error.borrow_mut() = Some(error);
+                    ShoreError::Message(message)
+                })
+        });
+        let busy = WriterLockError::Busy.to_string();
+        let write = match deferred {
+            Ok(write) => write,
+            Err(error) => {
+                if let Some(error) = publish_error.into_inner() {
+                    return Err(error);
+                }
+                let diagnostic = self.record_unavailable(&format!(
+                    "{busy}; derived receipt could not be deferred: {error}"
+                ));
+                return match (publication.get(), publish) {
+                    (None, Some(publish)) => self.publish_unavailable(publish, diagnostic),
+                    (outcome, _) => {
+                        let outcome = outcome.expect("a consumed publisher reported its outcome");
+                        self.publish_unavailable(|| Ok(outcome), diagnostic)
+                    }
+                };
+            }
+        };
+        let outcome = publication
+            .get()
+            .expect("a deferred write reported its publication outcome");
+        let (cursor, created) = match &write.publication {
+            DeferredPublication::Created(deferred) => (deferred.receipt.cursor, true),
+            DeferredPublication::Existing(cursor) => (*cursor, false),
+        };
+        match self.settle_deferred_receipts(lifecycle, SETTLEMENT_RESERVE) {
+            Ok((writer_lock, current)) => {
+                // Only the generation the receipt was proven against can hold
+                // it. A replacement reports its own head instead.
+                let head = if current.generation_id() == write.generation_id {
+                    cursor
+                } else {
+                    current.authority_head()
+                };
+                let token = DerivedVisibilityTokenV1 {
+                    generation_id: current.generation_id().to_owned(),
+                    epoch: head.epoch,
+                    head_sequence: head.sequence,
+                };
+                let caught_up = catch_up(current.service());
+                drop(writer_lock);
+                drop(current);
+                let (availability, diagnostics) = match caught_up {
+                    Ok(()) => (DerivedWriteAvailabilityV1::Current, Vec::new()),
+                    Err(error) => (
+                        DerivedWriteAvailabilityV1::CatchingUp,
+                        vec![self.record_catch_up_pending(&error).into()],
+                    ),
+                };
+                Ok(EventWriteAcknowledgement::new(
+                    outcome,
+                    availability,
+                    Some(token),
+                    diagnostics,
+                ))
+            }
+            Err(SettlementError::Busy) => {
+                let diagnostic = if created || deferred::has_pending(&self.store_root) {
+                    deferred_receipt_diagnostic(cursor.sequence)
+                } else {
+                    unavailable_diagnostic(&busy)
+                };
+                self.push_diagnostic(diagnostic.clone());
+                Ok(EventWriteAcknowledgement::new(
+                    outcome,
+                    DerivedWriteAvailabilityV1::Unavailable,
+                    None,
+                    vec![diagnostic.into()],
+                ))
+            }
+            Err(SettlementError::Failed(detail)) => {
+                let diagnostic = self.record_unavailable(&detail);
+                self.publish_unavailable(|| Ok(outcome), diagnostic)
+            }
+        }
+    }
+
+    /// Take the writer lock within the budget and open the current generation,
+    /// which settles every receipt this process retained for it.
+    fn settle_deferred_receipts(
+        &self,
+        lifecycle: &DerivedAccessLifecycle,
+        reserve: Duration,
+    ) -> std::result::Result<(StoreWriterLock, super::lifecycle::CurrentGeneration), SettlementError>
+    {
+        let writer_lock = self
+            .acquire_writer_lock(reserve)
+            .map_err(|error| match error {
+                WriterLockError::Busy => SettlementError::Busy,
+                error => SettlementError::Failed(error.to_string()),
+            })?;
+        match lifecycle.open_current_for_write_locked(&writer_lock) {
+            Ok(Some(current)) => Ok((writer_lock, current)),
+            Ok(None) => Err(SettlementError::Failed(
+                "no usable derived generation is current".to_owned(),
+            )),
+            Err(error) => Err(SettlementError::Failed(error.to_string())),
+        }
     }
 
     #[cfg(any(test, feature = "longitudinal-counting"))]
@@ -593,6 +778,43 @@ impl DerivedWriteCoordinator {
     }
 }
 
+/// Why receipts were not settled: the writer lock stayed busy, so they are
+/// still retained, or the generation could not admit them.
+enum SettlementError {
+    Busy,
+    Failed(String),
+}
+
+impl Drop for DerivedWriteCoordinator {
+    /// A single-command process has no later append, so its coordinator spends
+    /// what is left of the wait budget on receipts that are still deferred. The
+    /// operator advisory is raised only when they stay unsettled.
+    fn drop(&mut self) {
+        if thread::panicking() || !deferred::has_pending(&self.store_root) {
+            return;
+        }
+        let Some(lifecycle) = self.lifecycle.as_ref() else {
+            return;
+        };
+        let detail = match self.settle_deferred_receipts(lifecycle, Duration::ZERO) {
+            Ok((_writer_lock, current)) => {
+                // Projection lag is ordinary catch-up work for the next holder.
+                if let Err(error) = catch_up_after_publication(current.service()) {
+                    tracing::debug!(error, "derived_write_drop_catch_up_deferred");
+                }
+                return;
+            }
+            Err(SettlementError::Busy) => format!(
+                "{}; derived receipts were still unsettled when this writer closed",
+                WriterLockError::Busy
+            ),
+            Err(SettlementError::Failed(detail)) => detail,
+        };
+        tracing::warn!(detail, "derived_write_deferred_receipts_unsettled_at_drop");
+        enqueue_unavailable_process_hint(&self.store_root, unavailable_diagnostic(&detail));
+    }
+}
+
 pub(crate) fn take_process_diagnostics() -> Vec<DerivedWriteDiagnostic> {
     PROCESS_DIAGNOSTICS
         .get_or_init(|| Mutex::new(VecDeque::new()))
@@ -684,6 +906,18 @@ fn diagnostic(code: &'static str, detail: &str, quarantine: &str) -> DerivedWrit
     }
 }
 
+fn deferred_receipt_diagnostic(sequence: u64) -> DerivedWriteDiagnostic {
+    DerivedWriteDiagnostic {
+        code: DEFERRED_RECEIPT_DIAGNOSTIC_CODE,
+        message: format!(
+            "{}; the authoritative record is durable and its derived receipt (sequence {sequence}) \
+             awaits settlement by this process; run `pointbreak store derived status` to confirm \
+             the generation is current",
+            WriterLockError::Busy
+        ),
+    }
+}
+
 fn unavailable_diagnostic(detail: &str) -> DerivedWriteDiagnostic {
     const PREFIX: &str = "derived acceleration is unavailable (";
     let action = format!("); {RECOVERY_ACTION}");
@@ -696,6 +930,18 @@ fn unavailable_diagnostic(detail: &str) -> DerivedWriteDiagnostic {
         code: "derived_access_generation_unavailable",
         message: truncate_utf8(&message, MAX_DIAGNOSTIC_MESSAGE_BYTES),
     }
+}
+
+/// Observe the retained process-local diagnostics without draining them, for
+/// status documents that report but do not consume them.
+pub(crate) fn peek_process_diagnostics() -> Vec<DerivedWriteDiagnostic> {
+    PROCESS_DIAGNOSTICS
+        .get_or_init(|| Mutex::new(VecDeque::new()))
+        .lock()
+        .expect("derived process diagnostic lock poisoned")
+        .iter()
+        .cloned()
+        .collect()
 }
 
 fn truncate_utf8(value: &str, max_bytes: usize) -> String {
@@ -712,6 +958,7 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
@@ -720,7 +967,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        AppendCrashPoint, DerivedWriteCoordinator, StoreWriterLock, catch_up_after_publication,
+        AppendCrashPoint, DEFERRED_RECEIPT_DIAGNOSTIC_CODE, DerivedWriteCoordinator,
+        DerivedWriteMode, LOCK_WAIT_BUDGET, SETTLEMENT_RESERVE, StoreWriterLock, WriterLockError,
+        catch_up_after_publication, deferred,
     };
     use crate::bench_support::longitudinal::{
         LongitudinalCountingScopeV1, LongitudinalDerivedAccessPhaseOwnershipV1,
@@ -729,6 +978,7 @@ mod tests {
     use crate::canonical_hash::sha256_json_prefixed;
     use crate::crypto::SignerId;
     use crate::model::JournalId;
+    use crate::session::derived_access::cursor::TruthCursor;
     use crate::session::derived_access::history::{
         CurrentRead, DerivedHistoryAccess, DerivedHistoryAvailability, DerivedHistoryMode,
         DerivedHistoryStatus,
@@ -1099,10 +1349,9 @@ mod tests {
         use crate::session::DerivedWriteAvailabilityV1::Unavailable;
         let root = TempDir::new().unwrap();
         let truth = EventStore::open(root.path());
-        let lifecycle = active_product_lifecycle(&root);
-        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
-        let coordinator = DerivedWriteCoordinator::new(lifecycle).unwrap();
-        let held = StoreWriterLock::acquire(root.path()).unwrap();
+        // No generation was ever built: admission finds nothing usable and
+        // the coordinator degrades on its first publication.
+        let coordinator = DerivedWriteCoordinator::new(active_product_lifecycle(&root)).unwrap();
         for index in 0..2 {
             let ack = coordinator
                 .record_event_once_acknowledged(&event(index), || {
@@ -1120,10 +1369,331 @@ mod tests {
                 );
             }
         }
-        drop(held);
         assert!(
             !coordinator.take_diagnostics().is_empty(),
             "acknowledgement does not drain compatibility diagnostics"
+        );
+    }
+
+    /// A busy derived writer lock is not degradation: every deferred append
+    /// is acknowledged with its own receipt-deferred diagnostic, the
+    /// coordinator stays eligible, and the next admitted append settles the
+    /// whole chain before it is receipted itself.
+    #[test]
+    fn deferred_receipts_chain_and_settle_on_the_next_admission() {
+        use crate::session::DerivedWriteAvailabilityV1::{Current, Unavailable};
+        let root = TempDir::new().unwrap();
+        let truth = EventStore::open(root.path());
+        let lifecycle = active_product_lifecycle(&root);
+        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
+        let coordinator = DerivedWriteCoordinator::new(lifecycle.clone()).unwrap();
+        let held = StoreWriterLock::acquire(root.path()).unwrap();
+        for index in 0..2 {
+            let ack = coordinator
+                .record_event_once_acknowledged(&event(index), || {
+                    truth.record_event_once(&event(index))
+                })
+                .unwrap();
+            assert_eq!(ack.outcome, EventWriteOutcome::Created);
+            assert_eq!(ack.derived.availability, Unavailable);
+            assert!(ack.derived.token.is_none());
+            assert_eq!(ack.diagnostics.len(), 1, "{:?}", ack.diagnostics);
+            assert_eq!(ack.diagnostics[0].code, DEFERRED_RECEIPT_DIAGNOSTIC_CODE);
+            assert!(
+                ack.diagnostics[0]
+                    .message
+                    .contains("derived-access writer is busy")
+            );
+        }
+        assert_eq!(
+            DerivedWriteMode::load(&coordinator.mode),
+            DerivedWriteMode::AdmissionEligible
+        );
+        assert!(deferred::has_pending(root.path()));
+        assert_eq!(
+            lifecycle.status_read_only().unwrap().availability,
+            DerivedAccessAvailability::RebuildRequired,
+            "reads stay fail-closed until the receipts are settled"
+        );
+        drop(held);
+
+        let ack = coordinator
+            .record_event_once_acknowledged(&event(2), || truth.record_event_once(&event(2)))
+            .unwrap();
+        assert_eq!(ack.outcome, EventWriteOutcome::Created);
+        assert_eq!(ack.derived.availability, Current, "{:?}", ack.diagnostics);
+        assert_eq!(ack.derived.token.unwrap().head_sequence, 3);
+        assert!(ack.diagnostics.is_empty());
+        assert!(!deferred::has_pending(root.path()));
+        assert_eq!(
+            lifecycle.status_read_only().unwrap().availability,
+            DerivedAccessAvailability::Current
+        );
+        assert_eq!(
+            lifecycle.open_current().unwrap().unwrap().locator_applied(),
+            TruthCursor::new(1, 3),
+            "settled receipts are projected by the admitted append's catch-up"
+        );
+        assert_eq!(coordinator.take_diagnostics().len(), 2);
+    }
+
+    /// The holder lets go while truth is being published: the same append
+    /// settles its own receipt, so no authority gap outlives the call.
+    #[test]
+    fn a_deferred_append_settles_itself_once_the_lock_is_free() {
+        use crate::session::DerivedWriteAvailabilityV1::Current;
+        let root = TempDir::new().unwrap();
+        let truth = EventStore::open(root.path());
+        let lifecycle = active_product_lifecycle(&root);
+        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
+        let coordinator = DerivedWriteCoordinator::new(lifecycle.clone()).unwrap();
+        let held = StoreWriterLock::acquire(root.path()).unwrap();
+        let ack = coordinator
+            .record_event_once_acknowledged(&event(0), || {
+                let outcome = truth.record_event_once(&event(0));
+                drop(held);
+                outcome
+            })
+            .unwrap();
+        assert_eq!(ack.outcome, EventWriteOutcome::Created);
+        assert_eq!(ack.derived.availability, Current, "{:?}", ack.diagnostics);
+        assert_eq!(ack.derived.token.unwrap().head_sequence, 1);
+        assert!(ack.diagnostics.is_empty());
+        assert!(!deferred::has_pending(root.path()));
+        let current = lifecycle.open_current().unwrap().unwrap();
+        assert_eq!(current.authority_head(), TruthCursor::new(1, 1));
+        assert_eq!(current.locator_applied(), TruthCursor::new(1, 1));
+    }
+
+    /// Retrying an event whose receipt is still deferred is an idempotent
+    /// duplicate, not an unprovable publication that would degrade the writer.
+    #[test]
+    fn retrying_a_deferred_event_while_busy_keeps_the_writer_eligible() {
+        use crate::session::DerivedWriteAvailabilityV1::{Current, Unavailable};
+        let root = TempDir::new().unwrap();
+        let truth = EventStore::open(root.path());
+        let lifecycle = active_product_lifecycle(&root);
+        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
+        let coordinator = DerivedWriteCoordinator::new(lifecycle).unwrap();
+        let held = StoreWriterLock::acquire(root.path()).unwrap();
+        for expected in [EventWriteOutcome::Created, EventWriteOutcome::Existing] {
+            let ack = coordinator
+                .record_event_once_acknowledged(&event(0), || truth.record_event_once(&event(0)))
+                .unwrap();
+            assert_eq!(ack.outcome, expected);
+            assert_eq!(ack.derived.availability, Unavailable);
+            assert_eq!(ack.diagnostics[0].code, DEFERRED_RECEIPT_DIAGNOSTIC_CODE);
+        }
+        assert_eq!(
+            DerivedWriteMode::load(&coordinator.mode),
+            DerivedWriteMode::AdmissionEligible
+        );
+        drop(held);
+        let ack = coordinator
+            .record_event_once_acknowledged(&event(1), || truth.record_event_once(&event(1)))
+            .unwrap();
+        assert_eq!(ack.derived.availability, Current, "{:?}", ack.diagnostics);
+        assert_eq!(ack.derived.token.unwrap().head_sequence, 2);
+        assert_eq!(truth.list_events().unwrap().len(), 2);
+    }
+
+    /// The wait budget is one total for the coordinator, not one per append,
+    /// and appends leave a share of it for the drop.
+    #[test]
+    fn a_held_lock_costs_a_coordinator_one_bounded_wait_across_appends() {
+        let root = TempDir::new().unwrap();
+        let truth = EventStore::open(root.path());
+        let lifecycle = active_product_lifecycle(&root);
+        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
+        let coordinator = DerivedWriteCoordinator::new(lifecycle).unwrap();
+        let _held = StoreWriterLock::acquire(root.path()).unwrap();
+        let append = |index| {
+            coordinator
+                .record_event_once_acknowledged(&event(index), || {
+                    truth.record_event_once(&event(index))
+                })
+                .unwrap();
+            Duration::from_nanos(coordinator.lock_wait_spent.load(Ordering::Relaxed))
+        };
+        let after_first = append(0);
+        assert!(after_first >= LOCK_WAIT_BUDGET - SETTLEMENT_RESERVE);
+        for index in 1..4 {
+            assert_eq!(append(index), after_first, "later appends must not wait");
+        }
+        assert!(matches!(
+            coordinator.acquire_writer_lock(Duration::ZERO),
+            Err(WriterLockError::Busy)
+        ));
+        let after_drop_share =
+            Duration::from_nanos(coordinator.lock_wait_spent.load(Ordering::Relaxed));
+        assert!(after_drop_share >= LOCK_WAIT_BUDGET);
+    }
+
+    /// Retention is bounded. The append past the bound still publishes truth
+    /// once, but its gap is reported instead of being hidden.
+    #[test]
+    fn deferred_receipts_past_the_bound_degrade_without_losing_truth() {
+        let root = TempDir::new().unwrap();
+        let truth = EventStore::open(root.path());
+        let settled = event(0);
+        truth.record_event_once(&settled).unwrap();
+        let lifecycle = active_product_lifecycle(&root);
+        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
+        let coordinator = DerivedWriteCoordinator::new(lifecycle.clone()).unwrap();
+        let held = StoreWriterLock::acquire(root.path()).unwrap();
+        let bound = deferred::MAX_DEFERRED_RECEIPTS_PER_STORE;
+        for index in 1..=bound + 1 {
+            if index > bound {
+                // A retry retains nothing, so the full bound must not refuse
+                // it, whether its receipt is deferred or already settled.
+                for known in [&settled, &event(1)] {
+                    let ack = coordinator
+                        .record_event_once_acknowledged(known, || truth.record_event_once(known))
+                        .unwrap();
+                    assert_eq!(ack.outcome, EventWriteOutcome::Existing);
+                    assert_eq!(
+                        DerivedWriteMode::load(&coordinator.mode),
+                        DerivedWriteMode::AdmissionEligible
+                    );
+                }
+            }
+            let ack = coordinator
+                .record_event_once_acknowledged(&event(index), || {
+                    truth.record_event_once(&event(index))
+                })
+                .unwrap();
+            assert_eq!(ack.outcome, EventWriteOutcome::Created);
+            let expected = if index <= bound {
+                DEFERRED_RECEIPT_DIAGNOSTIC_CODE
+            } else {
+                "derived_access_generation_unavailable"
+            };
+            assert_eq!(ack.diagnostics[0].code, expected, "append {index}");
+        }
+        assert_eq!(
+            DerivedWriteMode::load(&coordinator.mode),
+            DerivedWriteMode::DegradedLoose
+        );
+        drop(held);
+        drop(coordinator);
+        assert_eq!(truth.list_events().unwrap().len(), bound + 2);
+        assert_eq!(
+            lifecycle.status_read_only().unwrap().availability,
+            DerivedAccessAvailability::RebuildRequired
+        );
+    }
+
+    /// A single-command process drops its coordinator with receipts still
+    /// deferred; the drop settles them once the lock is free.
+    #[test]
+    fn a_dropped_coordinator_settles_its_deferred_receipts() {
+        let root = TempDir::new().unwrap();
+        let truth = EventStore::open(root.path());
+        let lifecycle = active_product_lifecycle(&root);
+        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
+        let coordinator = DerivedWriteCoordinator::new(lifecycle.clone()).unwrap();
+        let held = StoreWriterLock::acquire(root.path()).unwrap();
+        let ack = coordinator
+            .record_event_once_acknowledged(&event(0), || truth.record_event_once(&event(0)))
+            .unwrap();
+        assert_eq!(ack.diagnostics[0].code, DEFERRED_RECEIPT_DIAGNOSTIC_CODE);
+        drop(held);
+        drop(coordinator);
+        assert!(!deferred::has_pending(root.path()));
+        let current = lifecycle.open_current().unwrap().unwrap();
+        assert_eq!(current.authority_head(), TruthCursor::new(1, 1));
+    }
+
+    /// A foreign carrier created inside the deferred window makes the receipt
+    /// unprovable. Truth stays durable and the write degrades exactly as an
+    /// unadmitted loose publication did, so the gap is reported, not hidden.
+    #[test]
+    fn a_foreign_carrier_during_a_deferred_publication_degrades_instead_of_hiding_the_gap() {
+        use crate::session::DerivedWriteAvailabilityV1::Unavailable;
+        let root = TempDir::new().unwrap();
+        let truth = EventStore::open(root.path());
+        let lifecycle = active_product_lifecycle(&root);
+        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
+        let coordinator = DerivedWriteCoordinator::new(lifecycle.clone()).unwrap();
+        let held = StoreWriterLock::acquire(root.path()).unwrap();
+        let ack = coordinator
+            .record_event_once_acknowledged(&event(0), || {
+                truth.record_event_once(&event(7)).unwrap();
+                truth.record_event_once(&event(0))
+            })
+            .unwrap();
+        drop(held);
+        assert_eq!(ack.outcome, EventWriteOutcome::Created);
+        assert_eq!(ack.derived.availability, Unavailable);
+        assert_eq!(ack.diagnostics.len(), 1);
+        assert_eq!(
+            ack.diagnostics[0].code,
+            "derived_access_generation_unavailable"
+        );
+        assert!(
+            ack.diagnostics[0]
+                .message
+                .contains("derived receipt could not be deferred"),
+            "{}",
+            ack.diagnostics[0].message
+        );
+        assert_eq!(
+            DerivedWriteMode::load(&coordinator.mode),
+            DerivedWriteMode::DegradedLoose
+        );
+        assert!(!deferred::has_pending(root.path()));
+        assert_eq!(truth.list_events().unwrap().len(), 2);
+        assert_eq!(
+            lifecycle.status_read_only().unwrap().availability,
+            DerivedAccessAvailability::RebuildRequired
+        );
+    }
+
+    /// Truth that moves out of band after a receipt was deferred cannot be
+    /// settled: the next admission reports the gap and the store requires an
+    /// explicit rebuild, as any out-of-band append always did.
+    #[test]
+    fn an_out_of_band_append_after_a_deferred_receipt_still_requires_rebuild() {
+        use crate::session::DerivedWriteAvailabilityV1::Unavailable;
+        let root = TempDir::new().unwrap();
+        let truth = EventStore::open(root.path());
+        let lifecycle = active_product_lifecycle(&root);
+        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
+        let coordinator = DerivedWriteCoordinator::new(lifecycle.clone()).unwrap();
+        let held = StoreWriterLock::acquire(root.path()).unwrap();
+        let deferred_ack = coordinator
+            .record_event_once_acknowledged(&event(0), || truth.record_event_once(&event(0)))
+            .unwrap();
+        assert_eq!(
+            deferred_ack.diagnostics[0].code,
+            DEFERRED_RECEIPT_DIAGNOSTIC_CODE
+        );
+        drop(held);
+        truth.record_event_once(&event(7)).unwrap();
+
+        let ack = coordinator
+            .record_event_once_acknowledged(&event(1), || truth.record_event_once(&event(1)))
+            .unwrap();
+        assert_eq!(ack.outcome, EventWriteOutcome::Created);
+        assert_eq!(ack.derived.availability, Unavailable);
+        assert!(
+            ack.diagnostics[0]
+                .message
+                .contains("deferred derived receipts could not be settled"),
+            "{}",
+            ack.diagnostics[0].message
+        );
+        assert!(!deferred::has_pending(root.path()));
+        assert_eq!(
+            lifecycle.status_read_only().unwrap().availability,
+            DerivedAccessAvailability::RebuildRequired
+        );
+        // A new coordinator over a rebuilt generation is current again.
+        drop(coordinator);
+        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
+        assert_eq!(
+            lifecycle.status_read_only().unwrap().availability,
+            DerivedAccessAvailability::Current
         );
     }
 
@@ -1218,10 +1788,7 @@ mod tests {
         assert_eq!(second.derived.availability, Unavailable);
         assert!(second.derived.token.is_none());
         assert_eq!(second.diagnostics.len(), 1);
-        assert_eq!(
-            second.diagnostics[0].code,
-            "derived_access_generation_unavailable"
-        );
+        assert_eq!(second.diagnostics[0].code, DEFERRED_RECEIPT_DIAGNOSTIC_CODE);
         assert_eq!(coordinator.take_diagnostics().len(), 2);
     }
 
@@ -1329,7 +1896,7 @@ mod tests {
         assert!(published_while_busy);
         assert_eq!(truth.list_events().unwrap().len(), 2);
         assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].code, "derived_access_generation_unavailable");
+        assert_eq!(diagnostics[0].code, DEFERRED_RECEIPT_DIAGNOSTIC_CODE);
         assert!(
             diagnostics[0]
                 .message

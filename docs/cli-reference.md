@@ -83,7 +83,10 @@ does not report duplicates that already existed in the store. Store-wide hygiene
 A writer reports derived-generation admission failure on its first attempted publication,
 not when its handle is constructed. For example, writing without a usable derived generation
 can succeed durably with `derived.availability: unavailable` and the top-level diagnostic
-`derived_access_generation_unavailable`.
+`derived_access_generation_unavailable`. A write that met a busy derived writer lock for longer
+than its wait budget succeeds durably with `derived.availability: unavailable` and the
+diagnostic `derived_access_receipt_deferred`; its derived receipt is settled later by the same
+process (see `pointbreak store`).
 
 These are additive v1 JSON fields: consumers must tolerate unknown fields. Strict decoders may need
 updating, and Rust callers constructing public result structs must supply the new fields. Existing
@@ -708,6 +711,17 @@ derived-path registry.
   A background run that stopped on it prefixes the same text with `background recovery stopped: `, and
   `build` and `rebuild` fail with it. See
   [Windows: the NTFS change journal](installation.md#windows-the-ntfs-change-journal).
+  When `availability` is `rebuild_required` because authoritative truth moved past what the generation
+  recorded, the document carries an `authorityGap` object naming the change-check `mechanism`, its
+  `verdict` (`changed` or `indeterminate`), the `recordedHead` the generation bound its authority to, and
+  the opaque `recordedAuthority` versus `observedAuthority` stamp identities; `detail` ends with the
+  explicit recovery: `store derived rebuild`, or `POINTBREAK_DERIVED_ACCESS=off` to read authoritative
+  data in the interim. Use the off mode for reads only: a write made with it adds another record that the
+  generation has no receipt for. The envelope's `diagnostics` list always contains
+  `derived_access_rebuild_required` in this state, followed by the derived write diagnostics this process
+  retained (at most eight). Write diagnostics are not persisted, so a status read from a fresh process
+  cannot show those of the writer that caused the gap. Text output prints the same fields as
+  `authority check`, `recorded authority`, `observed authority`, and `writer diagnostic` lines.
 - `build` synchronously creates or repairs a usable generation only when needed. If a validated current
   generation already exists, it emits a no-op `pointbreak.store-derived-build` receipt.
 - `rebuild` synchronously constructs and publishes a replacement generation even when the old generation
@@ -754,6 +768,20 @@ actionable hint for the exact store and process; it does not synchronously rebui
 publishes authoritative loose truth once and reports derived degradation, leaving the disposable generation
 for a later `build` or `rebuild`. Inspector is the interactive exception: it starts one asynchronous first
 build while keeping the shell and explicit authoritative fallback available.
+
+A busy derived writer lock is not degradation. A governed write that finds the lock held, by a
+maintenance pass or another process, may wait for it for at most 100 ms in total over the life of its
+store handle. If the holder outlasts that, the write still publishes authoritative truth once and retains
+a proven derived receipt in the process. It tries to settle the receipt before the write returns, and
+then reports `derived.availability: current` as usual. If the lock is still held, the write is
+acknowledged with `derived.availability: unavailable` and the diagnostic
+`derived_access_receipt_deferred`, and the receipt is settled by the next governed write in that process,
+its maintenance worker, or the writer when it closes. Reads stay fail-closed (`rebuild_required`) until
+then, and no rebuild is needed.
+
+Up to 64 receipts are retained for each store. A receipt that cannot be proven or settled leaves a gap
+that only `store derived rebuild` closes. This happens when an unrelated record appears in the same
+interval, when the 64-receipt limit is exceeded, or when the process exits while the lock is still held.
 
 When the derived profile is active and current, output-bounded `history` pages, `attention list`,
 explicitly bounded `revision list --limit` pages, and `summary show` use it without enumerating the event
