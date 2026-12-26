@@ -952,6 +952,35 @@ projection is stale and should be rebuilt from the event files. The event files 
 `pointbreak revision show` reuse this freshness primitive, and future derived-index projections should
 do the same rather than inventing per-projection hashes.
 
+### When derived access needs a rebuild
+
+The derived-access generation is disposable and is checked against the authoritative journal before
+it is used. If the journal has moved past what the generation recorded, `pointbreak store derived status`
+reports `rebuild_required`. The event files are intact and remain authoritative; only the derived copy is
+behind.
+
+Ordinary writes from several processes keep the generation current. A writer that finds the derived writer
+lock held still publishes its record once, then waits a bounded time to settle the derived receipt before it
+exits. A gap that cannot be closed this way remains when:
+
+- the lock stays held past that wait, or the process is killed before it settles
+- more than 64 receipts are waiting for one store
+- another record lands in the same interval, so the receipt can no longer be proven
+- a write ran with `POINTBREAK_DERIVED_ACCESS=off`, which leaves no receipt
+
+Pointbreak does not replace the generation of an activated store on its own. Recovery is explicit, through
+`Retry` in the Inspector or the command line:
+
+```bash
+pointbreak store derived status    # names the gap under "authority check"
+pointbreak store derived rebuild   # builds and publishes a replacement generation
+```
+
+A rebuild reads the complete event history, so it can be slow on a large store. It never changes event
+files. To keep reading before you run it, set `POINTBREAK_DERIVED_ACCESS=off`, which reads the event files
+directly. Use that mode for reads only. See the
+[CLI reference](cli-reference.md#pointbreak-store) for the status fields, waits and limits.
+
 ## Shared Mutable Files
 
 Authoritative facts should not live in read-modify-write shared JSON documents. Per-event files are
