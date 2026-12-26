@@ -293,8 +293,12 @@ or in another one such as an Inspector.
 
 The writer now treats the lock as transient:
 
-- A coordinator may wait at most 100 ms for the lock over its whole lifetime, its drop included. An attempt
-  that does not wait is always allowed.
+- A coordinator's appends may wait at most 100 ms for the lock over its whole lifetime. An attempt that does
+  not wait is always allowed.
+- A coordinator that closes with unsettled receipts may wait up to 2 seconds more. A single-command process
+  otherwise takes its receipt with it whenever a slow holder outlasts the append budget, and only an
+  explicit rebuild repairs that. Write workflows drop their store before their store authority guard, so no
+  other process can append during this wait; the cost is that other writers wait with it.
 - A holder that outlasts the admission share still lets truth publish at once. The writer proves the same
   single-carrier transition the admitted path proves (`begin/finish_created_transition` around the
   publication, anchored at the ledger's bound authority stamp or the last retained receipt) and retains

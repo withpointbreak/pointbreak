@@ -50,15 +50,18 @@ use crate::session::{
 
 const MAX_DIAGNOSTICS: usize = 8;
 const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 512;
-/// Total time one coordinator may spend waiting for a busy derived writer lock
-/// over its lifetime, its drop included. An attempt without waiting is always
-/// allowed.
+/// Total time one coordinator's appends may spend waiting for a busy derived
+/// writer lock over its lifetime. An attempt without waiting is always allowed.
 const LOCK_WAIT_BUDGET: Duration = Duration::from_millis(100);
 /// Admission leaves this much of the budget for settling the receipt it is
 /// about to defer.
 const ADMISSION_RESERVE: Duration = Duration::from_millis(50);
-/// Settlement after publication leaves this much for the coordinator's drop.
-const SETTLEMENT_RESERVE: Duration = Duration::from_millis(25);
+/// Time a closing coordinator may wait for the lock when it still holds
+/// unsettled receipts. They are lost with the process and only an explicit
+/// rebuild repairs that, so this is far longer than an append may wait. Write
+/// workflows drop their store before their store authority guard, so no other
+/// process can append during the wait.
+const DROP_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 #[cfg(any(test, feature = "longitudinal-counting"))]
 const QUALIFICATION_WRITER_ATTEMPTS: usize = 32;
@@ -107,7 +110,7 @@ pub(crate) struct DerivedWriteCoordinator {
     mode: AtomicU8,
     process_hint: Mutex<DerivedWriteDiagnostic>,
     diagnostics: Mutex<VecDeque<DerivedWriteDiagnostic>>,
-    /// Nanoseconds of [`LOCK_WAIT_BUDGET`] already spent.
+    /// Nanoseconds already spent waiting for the derived writer lock.
     lock_wait_spent: AtomicU64,
 }
 
@@ -278,7 +281,7 @@ impl DerivedWriteCoordinator {
             .lifecycle
             .as_ref()
             .expect("governed derived writes retain their admitted lifecycle");
-        let writer_lock = match self.acquire_writer_lock(ADMISSION_RESERVE) {
+        let writer_lock = match self.acquire_writer_lock(LOCK_WAIT_BUDGET - ADMISSION_RESERVE) {
             Ok(lock) => lock,
             Err(WriterLockError::Busy) => {
                 #[cfg(any(test, feature = "longitudinal-counting"))]
@@ -443,28 +446,32 @@ impl DerivedWriteCoordinator {
     }
 
     /// Acquire the derived writer lock, waiting for a busy holder only while
-    /// more than `reserve` of this coordinator's lifetime budget is left.
+    /// the coordinator's lifetime wait is below `limit`.
     fn acquire_writer_lock(
         &self,
-        reserve: Duration,
+        limit: Duration,
     ) -> std::result::Result<StoreWriterLock, WriterLockError> {
         loop {
             match StoreWriterLock::try_acquire(&self.store_root) {
                 Err(WriterLockError::Busy) => {}
                 result => return result,
             }
-            let spent = Duration::from_nanos(self.lock_wait_spent.load(Ordering::Relaxed));
-            let available = LOCK_WAIT_BUDGET
-                .saturating_sub(reserve)
-                .saturating_sub(spent);
+            let spent = self.lock_wait_spent();
+            let available = limit.saturating_sub(spent);
             if available.is_zero() {
                 return Err(WriterLockError::Busy);
             }
+            #[cfg(test)]
+            held_lock_for_test::release_if_waited(spent);
             let waiting = Instant::now();
             thread::sleep(available.min(LOCK_RETRY_INTERVAL));
             let waited = u64::try_from(waiting.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.lock_wait_spent.fetch_add(waited, Ordering::Relaxed);
         }
+    }
+
+    fn lock_wait_spent(&self) -> Duration {
+        Duration::from_nanos(self.lock_wait_spent.load(Ordering::Relaxed))
     }
 
     /// Publish truth while the derived writer lock stays held elsewhere,
@@ -523,7 +530,7 @@ impl DerivedWriteCoordinator {
             DeferredPublication::Created(deferred) => (deferred.receipt.cursor, true),
             DeferredPublication::Existing(cursor) => (*cursor, false),
         };
-        match self.settle_deferred_receipts(lifecycle, SETTLEMENT_RESERVE) {
+        match self.settle_deferred_receipts(lifecycle, LOCK_WAIT_BUDGET) {
             Ok((writer_lock, current)) => {
                 // Only the generation the receipt was proven against can hold
                 // it. A replacement reports its own head instead.
@@ -575,16 +582,16 @@ impl DerivedWriteCoordinator {
         }
     }
 
-    /// Take the writer lock within the budget and open the current generation,
+    /// Take the writer lock within `limit` and open the current generation,
     /// which settles every receipt this process retained for it.
     fn settle_deferred_receipts(
         &self,
         lifecycle: &DerivedAccessLifecycle,
-        reserve: Duration,
+        limit: Duration,
     ) -> std::result::Result<(StoreWriterLock, super::lifecycle::CurrentGeneration), SettlementError>
     {
         let writer_lock = self
-            .acquire_writer_lock(reserve)
+            .acquire_writer_lock(limit)
             .map_err(|error| match error {
                 WriterLockError::Busy => SettlementError::Busy,
                 error => SettlementError::Failed(error.to_string()),
@@ -786,8 +793,8 @@ enum SettlementError {
 }
 
 impl Drop for DerivedWriteCoordinator {
-    /// A single-command process has no later append, so its coordinator spends
-    /// what is left of the wait budget on receipts that are still deferred. The
+    /// A single-command process has no later append, so its coordinator waits up
+    /// to [`DROP_WAIT_BUDGET`] to settle receipts that are still deferred. The
     /// operator advisory is raised only when they stay unsettled.
     fn drop(&mut self) {
         if thread::panicking() || !deferred::has_pending(&self.store_root) {
@@ -796,7 +803,8 @@ impl Drop for DerivedWriteCoordinator {
         let Some(lifecycle) = self.lifecycle.as_ref() else {
             return;
         };
-        let detail = match self.settle_deferred_receipts(lifecycle, Duration::ZERO) {
+        let limit = self.lock_wait_spent() + DROP_WAIT_BUDGET;
+        let detail = match self.settle_deferred_receipts(lifecycle, limit) {
             Ok((_writer_lock, current)) => {
                 // Projection lag is ordinary catch-up work for the next holder.
                 if let Err(error) = catch_up_after_publication(current.service()) {
@@ -812,6 +820,34 @@ impl Drop for DerivedWriteCoordinator {
         };
         tracing::warn!(detail, "derived_write_deferred_receipts_unsettled_at_drop");
         enqueue_unavailable_process_hint(&self.store_root, unavailable_diagnostic(&detail));
+    }
+}
+
+/// A derived writer lock that the waiting thread itself releases, so a test of
+/// a bounded wait does not depend on how two threads are scheduled.
+#[cfg(test)]
+pub(crate) mod held_lock_for_test {
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    use super::StoreWriterLock;
+
+    thread_local! {
+        static HELD: RefCell<Option<(StoreWriterLock, Duration)>> = const { RefCell::new(None) };
+    }
+
+    /// Hold `lock` until a coordinator on this thread is about to wait for it
+    /// after having already waited at least `waited`.
+    pub(crate) fn hold_until_waited(lock: StoreWriterLock, waited: Duration) {
+        HELD.set(Some((lock, waited)));
+    }
+
+    pub(super) fn release_if_waited(spent: Duration) {
+        HELD.with_borrow_mut(|held| {
+            if held.as_ref().is_some_and(|(_, waited)| spent >= *waited) {
+                *held = None;
+            }
+        });
     }
 }
 
@@ -958,7 +994,6 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
-    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
@@ -967,9 +1002,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        AppendCrashPoint, DEFERRED_RECEIPT_DIAGNOSTIC_CODE, DerivedWriteCoordinator,
-        DerivedWriteMode, LOCK_WAIT_BUDGET, SETTLEMENT_RESERVE, StoreWriterLock, WriterLockError,
-        catch_up_after_publication, deferred,
+        AppendCrashPoint, DEFERRED_RECEIPT_DIAGNOSTIC_CODE, DROP_WAIT_BUDGET,
+        DerivedWriteCoordinator, DerivedWriteMode, LOCK_WAIT_BUDGET, StoreWriterLock,
+        catch_up_after_publication, deferred, held_lock_for_test,
     };
     use crate::bench_support::longitudinal::{
         LongitudinalCountingScopeV1, LongitudinalDerivedAccessPhaseOwnershipV1,
@@ -1497,36 +1532,58 @@ mod tests {
         assert_eq!(truth.list_events().unwrap().len(), 2);
     }
 
-    /// The wait budget is one total for the coordinator, not one per append,
-    /// and appends leave a share of it for the drop.
+    /// Appends share one wait budget, and a closing coordinator gives up on a
+    /// lock that is never released.
     #[test]
-    fn a_held_lock_costs_a_coordinator_one_bounded_wait_across_appends() {
+    fn a_held_lock_costs_a_coordinator_bounded_waits() {
         let root = TempDir::new().unwrap();
         let truth = EventStore::open(root.path());
         let lifecycle = active_product_lifecycle(&root);
         lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
-        let coordinator = DerivedWriteCoordinator::new(lifecycle).unwrap();
         let _held = StoreWriterLock::acquire(root.path()).unwrap();
+        let coordinator = DerivedWriteCoordinator::new(lifecycle).unwrap();
         let append = |index| {
             coordinator
                 .record_event_once_acknowledged(&event(index), || {
                     truth.record_event_once(&event(index))
                 })
                 .unwrap();
-            Duration::from_nanos(coordinator.lock_wait_spent.load(Ordering::Relaxed))
+            coordinator.lock_wait_spent()
         };
         let after_first = append(0);
-        assert!(after_first >= LOCK_WAIT_BUDGET - SETTLEMENT_RESERVE);
+        assert!(after_first >= LOCK_WAIT_BUDGET);
         for index in 1..4 {
             assert_eq!(append(index), after_first, "later appends must not wait");
         }
-        assert!(matches!(
-            coordinator.acquire_writer_lock(Duration::ZERO),
-            Err(WriterLockError::Busy)
-        ));
-        let after_drop_share =
-            Duration::from_nanos(coordinator.lock_wait_spent.load(Ordering::Relaxed));
-        assert!(after_drop_share >= LOCK_WAIT_BUDGET);
+        let closing = std::time::Instant::now();
+        drop(coordinator);
+        assert!(closing.elapsed() >= DROP_WAIT_BUDGET);
+        assert!(deferred::has_pending(root.path()));
+        assert_eq!(truth.list_events().unwrap().len(), 4);
+    }
+
+    /// A holder that outlasts the append's whole wait budget still leaves the
+    /// closing coordinator time to settle, so a single-command process does not
+    /// take its receipt with it.
+    #[test]
+    fn a_closing_coordinator_outwaits_a_holder_that_exhausted_the_append_budget() {
+        let root = TempDir::new().unwrap();
+        let truth = EventStore::open(root.path());
+        let lifecycle = active_product_lifecycle(&root);
+        lifecycle.rebuild(|_| LifecycleControl::Continue).unwrap();
+        let coordinator = DerivedWriteCoordinator::new(lifecycle.clone()).unwrap();
+        held_lock_for_test::hold_until_waited(
+            StoreWriterLock::acquire(root.path()).unwrap(),
+            LOCK_WAIT_BUDGET * 2,
+        );
+        let ack = coordinator
+            .record_event_once_acknowledged(&event(0), || truth.record_event_once(&event(0)))
+            .unwrap();
+        assert_eq!(ack.diagnostics[0].code, DEFERRED_RECEIPT_DIAGNOSTIC_CODE);
+        drop(coordinator);
+        assert!(!deferred::has_pending(root.path()));
+        let current = lifecycle.open_current().unwrap().unwrap();
+        assert_eq!(current.authority_head(), TruthCursor::new(1, 1));
     }
 
     /// Retention is bounded. The append past the bound still publishes truth

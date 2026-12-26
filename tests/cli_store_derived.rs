@@ -613,6 +613,84 @@ fn concurrent_writer_processes_and_a_reader_leave_the_generation_current() {
     );
 }
 
+/// #769: a command that published while the derived writer lock was held past
+/// its append budget settles its receipt before it exits, and writers that
+/// arrive during that wait do not break the chain.
+#[test]
+fn overlapping_commands_settle_after_a_long_held_writer_lock() {
+    const WRITERS: usize = 3;
+    let repo = populated_repo();
+    let repo_arg = repo.path().to_str().unwrap();
+    let store = common_dir_store(repo.path());
+    let home = harness_home();
+    let command = |args: &[&str]| {
+        let mut command = pointbreak_command();
+        command
+            .args(args)
+            .args(["--repo", repo_arg])
+            .env("POINTBREAK_HOME", &home)
+            .envs(ACTIVE.iter().copied())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    };
+    let run = |args: &[&str]| {
+        let output = command(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        parse_single_json(&output.stdout)
+    };
+    let built = run(&["store", "derived", "build"]);
+    let events = || std::fs::read_dir(store.join("events")).unwrap().count();
+    let before = events();
+
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(store.join("derived.writer.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let title = format!("overlapping writer {writer}");
+            command(&[
+                "observation",
+                "add",
+                "--track",
+                "agent:overlap",
+                "--title",
+                &title,
+            ])
+            .spawn()
+            .unwrap()
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while events() == before {
+        assert!(std::time::Instant::now() < deadline, "no writer published");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Outlast the published writer's 100 ms append budget.
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        writers
+            .iter_mut()
+            .all(|writer| writer.try_wait().unwrap().is_none()),
+        "a writer exited with its receipt unsettled"
+    );
+    lock.unlock().unwrap();
+    for writer in writers {
+        let output = writer.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let after = run(&["store", "derived", "status"]);
+    assert_eq!(after["availability"], "current", "{after}");
+    assert_eq!(after["generationId"], built["generationId"]);
+    assert_eq!(events(), before + WRITERS);
+}
+
 fn populated_repo() -> GitRepo {
     let repo = GitRepo::new();
     repo.write("src/lib.rs", "pub fn value() -> u32 { 1 }\n");

@@ -2471,7 +2471,7 @@ mod tests {
     use crate::session::derived_access::runtime::{DerivedAccessMaintenance, DerivedAccessMode};
     use crate::session::derived_access::semantic::change::CHANGE_READER_PROFILE_RESOURCE_V3;
     use crate::session::derived_access::sqlite::StoreWriterLock;
-    use crate::session::derived_access::writer::DerivedWriteCoordinator;
+    use crate::session::derived_access::writer::{DerivedWriteCoordinator, held_lock_for_test};
     use crate::session::event::{
         ArtifactRemovedPayload, BodyContentType, EventSignature, EventSignatureRecordedPayload,
         EventTarget, EventToBeSigned, FactPortRelationV1, FactRefV1, InputRequestOpenedPayload,
@@ -6478,18 +6478,12 @@ mod tests {
     fn a_briefly_busy_derived_writer_lock_is_awaited_within_the_admission_budget() {
         let fixture = ActiveChangeFixture::new(&[&[Some("brief"), Some("brief")]]);
         fixture.runtime.pause_background_worker_for_test();
-        let root = fixture._temp.path().to_path_buf();
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let held = StoreWriterLock::acquire(&root).expect("hold the derived writer lock");
-            held_tx.send(()).expect("report the held lock");
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            drop(held);
-        });
-        held_rx.recv().expect("wait for the held lock");
+        let held =
+            StoreWriterLock::acquire(fixture._temp.path()).expect("hold the derived writer lock");
+        // Released by the first wait, so a slow machine cannot outlast the budget.
+        held_lock_for_test::hold_until_waited(held, std::time::Duration::ZERO);
 
         let acknowledgement = fixture.append_unrelated_acknowledged("briefly-busy-writer");
-        holder.join().expect("join the lock holder");
         assert_eq!(acknowledgement.outcome, EventWriteOutcome::Created);
         assert_eq!(
             acknowledgement.derived.availability,
