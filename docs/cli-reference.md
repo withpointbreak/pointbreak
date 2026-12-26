@@ -770,18 +770,21 @@ for a later `build` or `rebuild`. Inspector is the interactive exception: it sta
 build while keeping the shell and explicit authoritative fallback available.
 
 A busy derived writer lock is not degradation. A governed write that finds the lock held, by a
-maintenance pass or another process, may wait for it for at most 100 ms in total over the life of its
+maintenance pass or another process, waits for it for at most 100 ms in total over the life of its
 store handle. If the holder outlasts that, the write still publishes authoritative truth once and retains
 a proven derived receipt in the process. It tries to settle the receipt before the write returns, and
 then reports `derived.availability: current` as usual. If the lock is still held, the write is
 acknowledged with `derived.availability: unavailable` and the diagnostic
 `derived_access_receipt_deferred`, and the receipt is settled by the next governed write in that process,
-its maintenance worker, or the writer when it closes. Reads stay fail-closed (`rebuild_required`) until
+its maintenance worker, or the writer when it closes. A closing writer that still holds an unsettled
+receipt waits up to 2 seconds more for the lock, so a command can take that much longer to exit, and other
+writers to the same store wait with it. Reads stay fail-closed (`rebuild_required`) until
 then, and no rebuild is needed.
 
 Up to 64 receipts are retained for each store. A receipt that cannot be proven or settled leaves a gap
 that only `store derived rebuild` closes. This happens when an unrelated record appears in the same
-interval, when the 64-receipt limit is exceeded, or when the process exits while the lock is still held.
+interval, when the 64-receipt limit is exceeded, when the lock stays held past the closing wait, or when
+the process is killed before it settles.
 
 When the derived profile is active and current, output-bounded `history` pages, `attention list`,
 explicitly bounded `revision list --limit` pages, and `summary show` use it without enumerating the event
