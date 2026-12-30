@@ -141,9 +141,12 @@ workflow-lint-assertions:
       scripts/run-release-plan.sh \
       scripts/run-release-verification.sh \
       scripts/project-sync-labels.sh \
-      scripts/project-sync-labels-selftest.sh
+      scripts/project-sync-labels-selftest.sh \
+      scripts/ci/retry-unacquired-runner-jobs.sh \
+      scripts/ci/retry-unacquired-runner-jobs-selftest.sh
     ./scripts/assert-release-identity-selftest.sh
     ./scripts/project-sync-labels-selftest.sh
+    ./scripts/ci/retry-unacquired-runner-jobs-selftest.sh
     expected="$(cat <<'EOF'
     [
       {"archive":"tar.gz","builder":"cargo","executable":"pointbreak","os":"macos-latest","rust-target":"x86_64-apple-darwin","target":"darwin-x64"},

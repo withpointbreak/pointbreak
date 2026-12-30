@@ -43,6 +43,17 @@ Projects: read and write and repository Issues: read); without it the sync step 
 the guard still runs. Theme on the board is hand-set and never touched. The label vocabulary
 itself is documented in `CONTRIBUTING.md`.
 
+## Runner-capacity retries (`retry-unacquired-jobs.yml`)
+
+GitHub cancels a hosted job after 15 minutes when no runner picks it up, and the run reports
+failure although none of our code ran. When every unsuccessful job in a `CI` or `Nightly` run ended
+that way, this workflow reruns those jobs: once when the run finishes, then on a half-hourly
+schedule, up to 8 attempts within 24 hours of the run being created. It leaves a run alone if any
+other job failed or a newer run exists for the same ref, so it never retries a test failure. A
+manual dispatch only reports its decisions unless `dry_run` is cleared. The decisions live in
+`scripts/ci/retry-unacquired-runner-jobs.sh` and are tested by its selftest under
+`just workflow-lint-assertions`. Remove the workflow once GitHub's macOS capacity recovers.
+
 ## Dispatch-only measurement (`windows-ci-measure.yml`)
 
 Never runs on push, pull request, or a schedule. Each boolean input dispatches one Windows instrument,
