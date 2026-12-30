@@ -855,6 +855,23 @@ fn commit_check_workflow_reports_shore_examples() {
 }
 
 #[test]
+fn retry_workflow_only_uses_default_branch_code_and_is_dispatchable() {
+    let retry = read_workflow("retry-unacquired-jobs.yml");
+    assert!(retry.contains("workflows: [CI, Nightly]"));
+    assert!(retry.contains("schedule:"));
+    assert!(
+        retry.contains("workflow_dispatch:"),
+        "a scheduled lane nobody can trigger by hand is a lane nobody can debug"
+    );
+    assert!(
+        !retry.contains("uses:") && !retry.contains("workflow_run.head_"),
+        "this workflow holds an actions: write token, so it must never fetch or \
+         run code from the pull request that triggered it"
+    );
+    assert!(retry.contains("scripts/ci/retry-unacquired-runner-jobs.sh"));
+}
+
+#[test]
 fn project_sync_workflow_mirrors_labels_and_is_dispatchable() {
     let sync = read_workflow("project-sync.yml");
     let decide = std::fs::read_to_string("scripts/project-sync-labels.sh")

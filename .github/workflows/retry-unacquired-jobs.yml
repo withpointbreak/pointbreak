@@ -1,0 +1,58 @@
+name: Retry unacquired jobs
+
+# GitHub cancels a hosted job after 15 minutes when no runner picks it up, and
+# the run then reports failure although none of our code ran. macOS arm64
+# capacity has done this repeatedly since November 2026
+# (https://github.com/orgs/community/discussions/211885). This workflow reruns
+# those jobs. It leaves a run alone if any other job failed, so it never retries
+# a test failure. The rules live in scripts/ci/retry-unacquired-runner-jobs.sh
+# and are tested by its selftest (just workflow-lint).
+#
+# The first retry follows the failed run; the schedule spaces out later ones.
+# Remove this workflow once GitHub's macOS capacity recovers.
+
+on:
+  workflow_run:
+    workflows: [CI, Nightly]
+    types: [completed]
+  schedule:
+    - cron: "11,41 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report decisions without rerunning anything"
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+concurrency:
+  group: retry-unacquired-jobs
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: retry
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - name: rerun jobs that no runner picked up
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # On workflow_run this is the default branch, never the head of the
+          # pull request that triggered it, so PR code cannot use this token.
+          SHA: ${{ github.sha }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # One file at a trusted commit; no checkout action needed.
+          script="$RUNNER_TEMP/retry-unacquired-runner-jobs.sh"
+          gh api "repos/${REPO}/contents/scripts/ci/retry-unacquired-runner-jobs.sh?ref=${SHA}" \
+            -H "Accept: application/vnd.github.raw" > "$script"
+          bash "$script" sweep | tee -a "$GITHUB_STEP_SUMMARY"
